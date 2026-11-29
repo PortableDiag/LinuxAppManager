@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **The release was current but its handoff references still described the old
+  project.** Updated the README’s installer behavior, remaining backlog, test
+  entry points, and manual commit/push/release/install procedure. Reconciled the
+  external Trellis workspace and the Refresher/EOD Summary prompts with v0.1.21,
+  project-local build paths, and the settled release policy. The detailed
+  2026-11-29 session report lives in AICodeLogs outside the public repository.
+  This follow-up changes documentation only; the published and installed
+  application remains v0.1.21.
+
 ## 0.1.21 — 2026-11-29
 
 - **Finding and updating apps required scanning the whole list and clicking each one.**

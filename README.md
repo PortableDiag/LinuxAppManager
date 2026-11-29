@@ -176,8 +176,10 @@ ship libadwaita, so the app dies on launch with:
 libadwaita-1.so.0: cannot open shared object file: No such file or directory
 ```
 
-`scripts/install.sh` detects and installs any missing runtime libs for you (via
-pkexec/apt). To do it by hand:
+`scripts/install.sh` prefers the built AppImage and its bundled installer. Only a
+fresh loose-binary installation checks and installs missing runtime libraries via
+pkexec/apt; it refuses to overwrite an existing bundled installation with a bare
+binary. To install runtime libraries by hand:
 
 ```bash
 sudo apt install libgtk-4-1 libadwaita-1-0
@@ -222,8 +224,45 @@ All/Updates/Installed/Not-installed filters, Update all, Flatpak passthrough, an
 System/Light/Dark appearance. Update all updates installed apps with available
 updates regardless of their auto-update flag; it never installs absent apps.
 
-Remaining investigation: the reported atlas freeze (not addressed in this work).
+Remaining work: the atlas freeze is unresolved and explicitly deferred; catalog
+lookups are still sequential, and a last-checked indicator and version pinning/
+downgrades remain backlog ideas. Real system-scope Flatpak authorization and
+launching a full Flatpak desktop application are not covered by the fixture tests.
+The manual release process is settled; lack of CI is not an unfinished feature.
 
+
+## Verification and completing work
+
+See [docs/TESTING.md](docs/TESTING.md) for the regular suite and isolated GTK/API,
+Flatpak and packaged self-install/self-update checks. At v0.1.21: 36 regular tests
+pass, and the display-dependent GTK test is run explicitly by the smoke script.
+
+Completed application changes must be committed, pushed, released and installed
+locally, without attribution trailers or signatures; see [AGENTS.md](AGENTS.md).
+The manual sequence is:
+
+```sh
+scripts/build-appimage.sh
+# Run the checks in docs/TESTING.md, then commit all intended source/docs changes.
+git tag vX.Y.Z
+git push --atomic origin main refs/tags/vX.Y.Z
+gh release create vX.Y.Z dist/LinuxAppManager-x86_64.AppImage \
+  --repo PortableDiag/LinuxAppManager --verify-tag --latest \
+  --title "vX.Y.Z" --notes-file target/release-notes.md
+APPIMAGE_EXTRACT_AND_RUN=1 TMPDIR="$PWD/target/tmp" \
+  dist/LinuxAppManager-x86_64.AppImage --install-self
+```
+
+Verify the published asset SHA-256 against `dist/`, check the installed version
+sidecar at `~/.config/linux-app-manager/versions/com.procomputation.LinuxAppManager`,
+and run `~/.local/bin/linux-app-manager --help`. The launcher must resolve to the
+OS-disk bundle, not project `target/`. Restart any older running GUI after updating.
+Partial local tag history is normal; compare the current release and remote refs.
+
+Session reports are saved outside this public repository in
+`/media/veracrypt1/AICodeLogs/linuxappmanager-SESSION-YYYY-MM-DD.md`. Read the newest
+report alongside the changelog and Trellis workspace; fixes made in another
+project's session may be recorded in that project's report.
 
 ## License
 
