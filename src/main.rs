@@ -8,19 +8,23 @@ mod api;
 mod backends;
 mod catalog;
 mod config;
+mod flatpak;
+mod http_cache;
 mod model;
 mod sources;
+#[cfg(test)]
+mod test_support;
 
 // adw's prelude re-exports gtk's, so we don't import gtk::prelude separately.
 use adw::prelude::*;
 use api::{ApiRequest, ApiResponse};
 use catalog::{Entry, Status};
-use model::{Kind, Origin, Source};
 use gtk::{gio, glib};
-use std::cell::RefCell;
+use model::{Kind, Origin, Source};
+use serde_json::{json, Value};
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
-use serde_json::{json, Value};
 
 const APP_ID: &str = "com.procomputation.LinuxAppManager";
 
@@ -32,6 +36,11 @@ struct Ui {
     nav: adw::NavigationView,
     /// Entries backing the list rows, indexed by row position (for row clicks).
     entries: RefCell<Vec<Entry>>,
+    search: RefCell<String>,
+    filter: Cell<u32>,
+    sort: Cell<u32>,
+    updating_all: Cell<bool>,
+    update_all: gtk::Button,
     /// Guards against overlapping refreshes.
     busy: RefCell<bool>,
     /// App ids with an install/update/removal running. `wire` greys the button
@@ -90,6 +99,7 @@ fn run_cli() -> Option<glib::ExitCode> {
             for (name, e) in &r.failed {
                 eprintln!("failed: {name}: {e}");
             }
+            catalog::notify_failures(&r);
             if r.updated.is_empty() && r.failed.is_empty() {
                 println!("nothing to update");
             }
@@ -209,11 +219,17 @@ fn cli_install(needle: &str) -> glib::ExitCode {
         return glib::ExitCode::FAILURE;
     };
     let Some(latest) = &entry.latest else {
-        eprintln!("{}: couldn't resolve a latest release to install", entry.source.name);
+        eprintln!(
+            "{}: couldn't resolve a latest release to install",
+            entry.source.name
+        );
         return glib::ExitCode::FAILURE;
     };
     if !entry.installable() {
-        eprintln!("{}: no downloadable release asset for this host", entry.source.name);
+        eprintln!(
+            "{}: no downloadable release asset for this host",
+            entry.source.name
+        );
         return glib::ExitCode::FAILURE;
     }
     match backends::install(&entry.source, latest) {
@@ -241,13 +257,11 @@ fn cli_import(incoming: anyhow::Result<Vec<Source>>) -> glib::ExitCode {
             return glib::ExitCode::FAILURE;
         }
     };
-    let existing = config::load_sources().unwrap_or_default();
-    let (merged, added, updated) = config::merge(&existing, list);
-    match config::save_sources(&merged) {
-        Ok(()) => {
+    match config::merge_sources(list) {
+        Ok((added, updated, total)) => {
             println!(
                 "Imported: {added} added, {updated} updated ({} total)",
-                merged.len()
+                total
             );
             glib::ExitCode::SUCCESS
         }
@@ -294,13 +308,37 @@ fn build_ui(app: &adw::Application) {
         .build();
     list.add_css_class("boxed-list");
 
+    let search = gtk::SearchEntry::builder()
+        .placeholder_text("Search apps")
+        .hexpand(true)
+        .build();
+    let sort = gtk::DropDown::from_strings(&["Name", "Updates first", "Installed first"]);
+    sort.set_tooltip_text(Some("Sort apps"));
+    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    controls.append(&search);
+    controls.append(&sort);
+    let chips = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let mut filters: Vec<gtk::ToggleButton> = Vec::new();
+    for label in ["All", "Updates", "Installed", "Not installed"] {
+        let chip = gtk::ToggleButton::with_label(label);
+        if let Some(first) = filters.first() {
+            chip.set_group(Some(first));
+        }
+        chips.append(&chip);
+        filters.push(chip);
+    }
+    filters[0].set_active(true);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    content.append(&controls);
+    content.append(&chips);
+    content.append(&list);
     let clamp = adw::Clamp::builder()
         .maximum_size(700)
         .margin_top(12)
         .margin_bottom(12)
         .margin_start(12)
         .margin_end(12)
-        .child(&list)
+        .child(&content)
         .build();
     let scroller = gtk::ScrolledWindow::builder()
         .vexpand(true)
@@ -320,6 +358,9 @@ fn build_ui(app: &adw::Application) {
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&adw::WindowTitle::new("App Manager", "")));
     header.pack_start(&refresh_btn);
+    let update_all = gtk::Button::with_label("Update all");
+    update_all.set_sensitive(false);
+    header.pack_start(&update_all);
     header.pack_end(&menu_btn);
     header.pack_end(&add_btn);
 
@@ -355,6 +396,11 @@ fn build_ui(app: &adw::Application) {
         toasts,
         nav,
         entries: RefCell::new(Vec::new()),
+        search: RefCell::new(String::new()),
+        filter: Cell::new(0),
+        sort: Cell::new(0),
+        updating_all: Cell::new(false),
+        update_all: update_all.clone(),
         busy: RefCell::new(false),
         inflight: RefCell::new(HashSet::new()),
         api: RefCell::new(None),
@@ -362,6 +408,41 @@ fn build_ui(app: &adw::Application) {
         api_key: RefCell::new(api::load_or_create_key().unwrap_or_default()),
     });
 
+    search.connect_search_changed({
+        let ui = ui.clone();
+        move |entry| {
+            *ui.search.borrow_mut() = entry.text().to_lowercase();
+            render(&ui);
+        }
+    });
+    sort.connect_selected_notify({
+        let ui = ui.clone();
+        move |sort| {
+            ui.sort.set(sort.selected());
+            render(&ui);
+        }
+    });
+    for (index, chip) in filters.into_iter().enumerate() {
+        chip.connect_toggled({
+            let ui = ui.clone();
+            move |chip| {
+                if chip.is_active() {
+                    ui.filter.set(index as u32);
+                    render(&ui);
+                }
+            }
+        });
+    }
+    update_all.connect_clicked({
+        let ui = ui.clone();
+        move |_| {
+            let ui = ui.clone();
+            glib::spawn_future_local(async move {
+                let _ = update_everything(ui).await;
+            });
+        }
+    });
+    apply_theme(&config::load_settings().theme);
     let ui_btn = ui.clone();
     refresh_btn.connect_clicked(move |_| {
         // Manual refresh also re-scans followed accounts for new repos.
@@ -379,7 +460,12 @@ fn build_ui(app: &adw::Application) {
         if idx < 0 {
             return;
         }
-        let entry = ui_row.entries.borrow().get(idx as usize).cloned();
+        let entry = ui_row
+            .entries
+            .borrow()
+            .iter()
+            .find(|e| e.source.id == row.widget_name())
+            .cloned();
         if let Some(entry) = entry {
             push_detail(&ui_row, entry);
         }
@@ -389,7 +475,13 @@ fn build_ui(app: &adw::Application) {
     let settings = config::load_settings();
     if settings.api_enabled {
         if let Err(e) = rebind_api(&ui, settings.api_port) {
-            toast(&ui, &format!("Local API could not listen on port {}: {e}", settings.api_port));
+            toast(
+                &ui,
+                &format!(
+                    "Local API could not listen on port {}: {e}",
+                    settings.api_port
+                ),
+            );
         }
     }
     serve_api(&ui, api_rx);
@@ -408,7 +500,10 @@ fn run_auto_update(ui: Rc<Ui>) {
     glib::spawn_future_local(async move {
         let Ok(result) = rx.recv().await else { return };
         for name in &result.updated {
-            toast(&ui, &format!("Auto-updated {name} (restart to apply if it's this app)"));
+            toast(
+                &ui,
+                &format!("Auto-updated {name} (restart to apply if it's this app)"),
+            );
         }
         for (name, e) in &result.failed {
             toast(&ui, &format!("Auto-update of {name} failed: {e}"));
@@ -437,11 +532,14 @@ fn discover_follows(ui: Rc<Ui>) {
         if found.is_empty() {
             return;
         }
-        let existing = config::load_sources().unwrap_or_default();
-        let (merged, added, _) = config::merge(&existing, found);
-        if added > 0 && config::save_sources(&merged).is_ok() {
-            toast(&ui, &format!("Found {added} new app(s) from followed users"));
-            refresh(ui);
+        if let Ok((added, _, _)) = config::merge_sources(found) {
+            if added > 0 {
+                toast(
+                    &ui,
+                    &format!("Found {added} new app(s) from followed users"),
+                );
+                refresh(ui);
+            }
         }
     });
 }
@@ -455,12 +553,14 @@ fn import_export_menu(ui: &Rc<Ui>) -> gtk::Popover {
     vbox.set_margin_start(6);
     vbox.set_margin_end(6);
 
-    let items: [(&str, fn(Rc<Ui>)); 5] = [
+    type MenuAction = (&'static str, fn(Rc<Ui>));
+    let items: [MenuAction; 6] = [
         ("Follow GitHub user…", follow_user_dialog),
         ("Import official list", import_official),
         ("Import from file…", import_file),
         ("Export config…", export_file),
         ("Local API…", api_dialog),
+        ("Appearance…", appearance_dialog),
     ];
     for (label, action) in items {
         let btn = gtk::Button::builder()
@@ -505,15 +605,8 @@ fn refresh(ui: Rc<Ui>) {
         clear(&ui.list);
         // Keep entries in sync with row positions for click → detail lookups.
         *ui.entries.borrow_mut() = entries.clone();
-        if entries.is_empty() {
-            ui.list
-                .append(&status_row("No sources. Add one with ＋ or import a list."));
-        } else {
-            for entry in entries {
-                ui.list.append(&app_row(&ui, entry));
-            }
-        }
         *ui.busy.borrow_mut() = false;
+        render(&ui);
 
         // Test hook: exercise detail-page construction + push for real.
         if std::env::var_os("LAM_TEST_DETAIL").is_some() {
@@ -530,7 +623,7 @@ fn refresh(ui: Rc<Ui>) {
 fn app_row(ui: &Rc<Ui>, entry: Entry) -> adw::ActionRow {
     let row = adw::ActionRow::builder()
         .title(&entry.source.name)
-        .subtitle(&entry.subtitle())
+        .subtitle(entry.subtitle())
         .activatable(true)
         .build();
 
@@ -553,7 +646,10 @@ fn app_row(ui: &Rc<Ui>, entry: Entry) -> adw::ActionRow {
     row.add_suffix(&auto);
 
     // Uninstall button, when something is installed.
-    if matches!(status, Status::UpToDate | Status::UpdateAvailable | Status::Unknown) {
+    if matches!(
+        status,
+        Status::UpToDate | Status::UpdateAvailable | Status::Unknown
+    ) {
         let btn = gtk::Button::with_label("Uninstall");
         btn.set_valign(gtk::Align::Center);
         btn.add_css_class("flat");
@@ -570,7 +666,9 @@ fn app_row(ui: &Rc<Ui>, entry: Entry) -> adw::ActionRow {
             btn.set_valign(gtk::Align::Center);
             row.add_suffix(&btn);
         }
-    } else if let Some((label, action, suggested)) = normal_primary(status, entry.source.cli, entry.installable()) {
+    } else if let Some((label, action, suggested)) =
+        normal_primary(status, entry.source.cli, entry.installable())
+    {
         let btn = gtk::Button::with_label(label);
         btn.set_valign(gtk::Align::Center);
         if suggested {
@@ -585,6 +683,7 @@ fn app_row(ui: &Rc<Ui>, entry: Entry) -> adw::ActionRow {
         row.add_suffix(&btn);
     }
 
+    row.set_widget_name(&entry.source.id);
     row
 }
 
@@ -597,7 +696,11 @@ fn app_row(ui: &Rc<Ui>, entry: Entry) -> adw::ActionRow {
 /// release exists, the primary becomes **Reinstall**: it fetches the current
 /// release and records its version, turning the dead-end "unknown" into a
 /// one-click fix. (Open returns as soon as the version is known.)
-fn normal_primary(status: Status, cli: bool, installable: bool) -> Option<(&'static str, Action, bool)> {
+fn normal_primary(
+    status: Status,
+    cli: bool,
+    installable: bool,
+) -> Option<(&'static str, Action, bool)> {
     match status {
         Status::NotInstalled => Some(("Install", Action::Install, true)),
         Status::UpdateAvailable => Some(("Update", Action::Update, true)),
@@ -649,7 +752,11 @@ fn self_install_label() -> Option<&'static str> {
     if backends::running_appimage().is_some() {
         // Running straight off the .AppImage file (USB / download) — always
         // offer to install/refresh the on-disk bundle.
-        return Some(if installed.exists() { "Reinstall this copy" } else { "Install" });
+        return Some(if installed.exists() {
+            "Reinstall this copy"
+        } else {
+            "Install"
+        });
     }
     let running = std::env::current_exe().ok()?;
     if running.starts_with(config::self_bundle_dir()) {
@@ -675,7 +782,13 @@ fn do_self_install(ui: Rc<Ui>) {
 async fn perform_self_install(ui: Rc<Ui>) -> Result<String, String> {
     match background(backends::install_self).await {
         Some(Ok(path)) => {
-            toast(&ui, &format!("Installed to {} — launch it from your app menu", path.display()));
+            toast(
+                &ui,
+                &format!(
+                    "Installed to {} — launch it from your app menu",
+                    path.display()
+                ),
+            );
             refresh(ui);
             Ok(path.display().to_string())
         }
@@ -707,7 +820,10 @@ fn build_detail_page(ui: &Rc<Ui>, entry: Entry) -> adw::NavigationPage {
     // Details.
     let details = adw::PreferencesGroup::builder().title("Details").build();
     let add_row = |title: &str, value: &str| {
-        let r = adw::ActionRow::builder().title(title).subtitle(value).build();
+        let r = adw::ActionRow::builder()
+            .title(title)
+            .subtitle(value)
+            .build();
         r.set_subtitle_selectable(true);
         details.add(&r);
     };
@@ -723,7 +839,10 @@ fn build_detail_page(ui: &Rc<Ui>, entry: Entry) -> adw::NavigationPage {
     if src.cli {
         add_row(
             "Run from terminal",
-            &format!("{}  (~/.local/bin must be on your PATH)", src.package_name()),
+            &format!(
+                "{}  (~/.local/bin must be on your PATH)",
+                src.package_name()
+            ),
         );
     }
     add_row("Source", &origin_text(&src.origin));
@@ -740,7 +859,9 @@ fn build_detail_page(ui: &Rc<Ui>, entry: Entry) -> adw::NavigationPage {
         .map(str::trim)
         .filter(|n| !n.is_empty())
     {
-        let g = adw::PreferencesGroup::builder().title("Release notes").build();
+        let g = adw::PreferencesGroup::builder()
+            .title("Release notes")
+            .build();
         let label = gtk::Label::builder()
             .label(notes)
             .wrap(true)
@@ -767,7 +888,9 @@ fn build_detail_page(ui: &Rc<Ui>, entry: Entry) -> adw::NavigationPage {
         if let Some(btn) = self_action_button(ui, &entry, status) {
             bx.append(&btn);
         }
-    } else if let Some((label, action, suggested)) = normal_primary(status, entry.source.cli, entry.installable()) {
+    } else if let Some((label, action, suggested)) =
+        normal_primary(status, entry.source.cli, entry.installable())
+    {
         let btn = gtk::Button::with_label(label);
         if suggested {
             btn.add_css_class("suggested-action");
@@ -779,7 +902,10 @@ fn build_detail_page(ui: &Rc<Ui>, entry: Entry) -> adw::NavigationPage {
         wire_detail(&btn, ui, entry.clone(), action);
         bx.append(&btn);
     }
-    if matches!(status, Status::UpToDate | Status::UpdateAvailable | Status::Unknown) {
+    if matches!(
+        status,
+        Status::UpToDate | Status::UpdateAvailable | Status::Unknown
+    ) {
         let btn = gtk::Button::with_label("Uninstall");
         btn.add_css_class("destructive-action");
         btn.set_tooltip_text(Some("Remove the installed app from this machine"));
@@ -873,6 +999,7 @@ fn kind_text(k: Kind) -> &'static str {
         Kind::Bin => "Executable (~/.local/bin)",
         Kind::AppImage => "AppImage (unpacked into the app menu)",
         Kind::Deb => "Debian package (apt)",
+        Kind::Flatpak => "Flatpak",
         Kind::Tar => "Tarball (~/.local/bin)",
     }
 }
@@ -883,6 +1010,14 @@ fn origin_text(o: &Origin) -> String {
         Origin::Url { url } => url.clone(),
         Origin::Local { path } => path.clone(),
         Origin::Appupdates { slug } => format!("{}/{slug}", crate::sources::APPUPDATES_FEED),
+        Origin::Flatpak {
+            remote,
+            app,
+            system,
+        } => format!(
+            "{remote}: {app} ({})",
+            if *system { "system" } else { "user" }
+        ),
     }
 }
 
@@ -947,7 +1082,10 @@ async fn perform(ui: Rc<Ui>, entry: Entry, action: Action) -> Result<String, Act
     if let Action::Open = action {
         return backends::open(&entry.source)
             .map(|()| format!("Opened {}", entry.source.name))
-            .map_err(|e| ActionError { busy: false, message: e.to_string() });
+            .map_err(|e| ActionError {
+                busy: false,
+                message: e.to_string(),
+            });
     }
 
     // One action per app at a time. Without this a second click starts a second
@@ -958,7 +1096,10 @@ async fn perform(ui: Rc<Ui>, entry: Entry, action: Action) -> Result<String, Act
     if !ui.inflight.borrow_mut().insert(id.clone()) {
         let message = format!("{} is already working — hang on", entry.source.name);
         toast(&ui, &message);
-        return Err(ActionError { busy: true, message });
+        return Err(ActionError {
+            busy: true,
+            message,
+        });
     }
 
     // A terminal app has nothing to click afterwards — tell the user how to
@@ -1011,14 +1152,22 @@ async fn perform(ui: Rc<Ui>, entry: Entry, action: Action) -> Result<String, Act
     progress.dismiss();
     ui.inflight.borrow_mut().remove(&id);
     let result = match outcome {
-        Ok(Err(e)) => Err(ActionError { busy: false, message: format!("Failed: {e}") }),
+        Ok(Err(e)) => Err(ActionError {
+            busy: false,
+            message: format!("Failed: {e}"),
+        }),
         Ok(Ok(())) => Ok(match cli_hint {
-            Some(pkg) => format!("Installed. '{pkg}' is a terminal app — open a NEW terminal and run: {pkg}"),
+            Some(pkg) => {
+                format!("Installed. '{pkg}' is a terminal app — open a NEW terminal and run: {pkg}")
+            }
             None => format!("{done} {name}"),
         }),
         // The worker thread died without reporting (dropped sender) — never
         // leave the click with no feedback at all.
-        Err(_) => Err(ActionError { busy: false, message: "Action interrupted — please try again".into() }),
+        Err(_) => Err(ActionError {
+            busy: false,
+            message: "Action interrupted — please try again".into(),
+        }),
     };
     match &result {
         Ok(m) => toast(&ui, m),
@@ -1135,16 +1284,28 @@ fn source_dialog(ui: &Rc<Ui>, existing: Option<Source>) {
 
     let form = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let name_e = gtk::Entry::builder().placeholder_text("Name").build();
+    let origin_dd = gtk::DropDown::from_strings(&[
+        "GitHub",
+        "Download URL",
+        "Local folder",
+        "Update feed",
+        "Flatpak",
+    ]);
     let repo_e = gtk::Entry::builder()
-        .placeholder_text("GitHub owner/repo")
+        .placeholder_text("Repository, URL, folder, feed slug or Flatpak app ID/ref")
         .build();
+    let remote_e = gtk::Entry::builder()
+        .placeholder_text("Flatpak remote (e.g. flathub)")
+        .build();
+    let system = gtk::CheckButton::with_label("System Flatpak installation");
+    let cli = gtk::CheckButton::with_label("Terminal application");
     let pkg_e = gtk::Entry::builder()
         .placeholder_text("Executable / package name")
         .build();
     let path_e = gtk::Entry::builder()
         .placeholder_text("bin path (optional, e.g. ~/App or /media/…/app)")
         .build();
-    let kind_dd = gtk::DropDown::from_strings(&["bin", "appimage", "deb", "tar"]);
+    let kind_dd = gtk::DropDown::from_strings(&["bin", "appimage", "deb", "tar", "flatpak"]);
     for w in [
         name_e.upcast_ref::<gtk::Widget>(),
         repo_e.upcast_ref(),
@@ -1157,9 +1318,24 @@ fn source_dialog(ui: &Rc<Ui>, existing: Option<Source>) {
     // Prefill when editing.
     if let Some(s) = &existing {
         name_e.set_text(&s.name);
-        if let Origin::Github { repo } = &s.origin {
-            repo_e.set_text(repo);
-        }
+        let (selected, value) = match &s.origin {
+            Origin::Github { repo } => (0, repo.as_str()),
+            Origin::Url { url } => (1, url.as_str()),
+            Origin::Local { path } => (2, path.as_str()),
+            Origin::Appupdates { slug } => (3, slug.as_str()),
+            Origin::Flatpak {
+                remote,
+                app,
+                system: sys,
+            } => {
+                remote_e.set_text(remote);
+                system.set_active(*sys);
+                (4, app.as_str())
+            }
+        };
+        origin_dd.set_selected(selected);
+        repo_e.set_text(value);
+        cli.set_active(s.cli);
         pkg_e.set_text(s.package.as_deref().unwrap_or(""));
         path_e.set_text(s.install_path.as_deref().unwrap_or(""));
         kind_dd.set_selected(match s.kind {
@@ -1167,11 +1343,41 @@ fn source_dialog(ui: &Rc<Ui>, existing: Option<Source>) {
             Kind::AppImage => 1,
             Kind::Deb => 2,
             Kind::Tar => 3,
+            Kind::Flatpak => 4,
         });
     }
 
+    remote_e.set_visible(origin_dd.selected() == 4);
+    system.set_visible(origin_dd.selected() == 4);
+    origin_dd.connect_selected_notify({
+        let remote = remote_e.clone();
+        let system = system.clone();
+        let kind = kind_dd.clone();
+        let value = repo_e.clone();
+        move |origin| {
+            let flatpak = origin.selected() == 4;
+            remote.set_visible(flatpak);
+            system.set_visible(flatpak);
+            if flatpak {
+                kind.set_selected(4);
+            } else if kind.selected() == 4 {
+                kind.set_selected(0);
+            }
+            value.set_placeholder_text(Some(match origin.selected() {
+                1 => "Download URL",
+                2 => "Local release folder",
+                3 => "Update feed slug",
+                4 => "Flatpak app ID or full ref",
+                _ => "GitHub owner/repo",
+            }));
+        }
+    });
     form.append(&name_e);
+    form.append(&origin_dd);
     form.append(&repo_e);
+    form.append(&remote_e);
+    form.append(&system);
+    form.append(&cli);
     form.append(&pkg_e);
     form.append(&path_e);
     form.append(&kind_dd);
@@ -1183,20 +1389,44 @@ fn source_dialog(ui: &Rc<Ui>, existing: Option<Source>) {
             return;
         }
         let name = name_e.text().trim().to_string();
-        let repo = normalize_repo(&repo_e.text());
+        let value = repo_e.text().trim().to_owned();
+        let origin = match origin_dd.selected() {
+            1 => Origin::Url { url: value.clone() },
+            2 => Origin::Local {
+                path: value.clone(),
+            },
+            3 => Origin::Appupdates {
+                slug: value.clone(),
+            },
+            4 => Origin::Flatpak {
+                remote: remote_e.text().trim().to_owned(),
+                app: value.clone(),
+                system: system.is_active(),
+            },
+            _ => Origin::Github {
+                repo: normalize_repo(&value),
+            },
+        };
         let pkg = pkg_e.text().trim().to_string();
         let path = path_e.text().trim().to_string();
-        if name.is_empty() || repo.is_empty() {
-            toast(&ui, "Name and GitHub repo are required");
+        if name.is_empty() || value.is_empty() {
+            toast(&ui, "Name and source are required");
             return;
         }
         let kind = match kind_dd.selected() {
             1 => Kind::AppImage,
             2 => Kind::Deb,
             3 => Kind::Tar,
+            4 => Kind::Flatpak,
             _ => Kind::Bin,
         };
-        let id = if pkg.is_empty() { slug(&name) } else { pkg.clone() };
+        let id = existing.as_ref().map(|s| s.id.clone()).unwrap_or_else(|| {
+            if pkg.is_empty() {
+                slug(&name)
+            } else {
+                pkg.clone()
+            }
+        });
         let src = Source {
             id: id.clone(),
             name,
@@ -1205,17 +1435,25 @@ fn source_dialog(ui: &Rc<Ui>, existing: Option<Source>) {
             kind,
             package: (!pkg.is_empty()).then_some(pkg),
             install_path: (!path.is_empty()).then_some(path),
-            origin: Origin::Github { repo },
+            origin,
             auto_update: existing.as_ref().map(|e| e.auto_update).unwrap_or(false),
-            cli: false,
+            cli: cli.is_active(),
         };
-        // If editing changed the id, drop the old entry so we don't dup it.
-        if let Some(old) = &existing {
-            if old.id != id {
-                let _ = config::remove_source(&old.id);
-            }
+        if let Err(e) = src.validate() {
+            toast(&ui, &e.to_string());
+            return;
         }
-        apply_import(ui.clone(), vec![src]);
+        if let Some(original) = &existing {
+            match config::replace_source(original, src) {
+                Ok(()) => {
+                    toast(&ui, "Source saved");
+                    refresh(ui.clone());
+                }
+                Err(e) => toast(&ui, &format!("Save failed: {e}")),
+            }
+        } else {
+            apply_import(ui.clone(), vec![src]);
+        }
     });
     dialog.present();
 }
@@ -1285,10 +1523,8 @@ fn remove_from_list(ui: Rc<Ui>, id: &str) {
 
 /// Merge sources into the live list, save, refresh, and report the result.
 fn apply_import(ui: Rc<Ui>, incoming: Vec<Source>) {
-    let existing = config::load_sources().unwrap_or_default();
-    let (merged, added, updated) = config::merge(&existing, incoming);
-    match config::save_sources(&merged) {
-        Ok(()) => {
+    match config::merge_sources(incoming) {
+        Ok((added, updated, _total)) => {
             toast(&ui, &format!("Imported · {added} added, {updated} updated"));
             refresh(ui);
         }
@@ -1479,7 +1715,10 @@ fn apply_new_key(ui: &Rc<Ui>, key: String, switch: &adw::SwitchRow) {
     let running = ui.api.borrow().as_ref().map(|s| s.port());
     if let Some(port) = running {
         if let Err(e) = rebind_api(ui, port) {
-            toast(ui, &format!("Local API could not restart on port {port}: {e}"));
+            toast(
+                ui,
+                &format!("Local API could not restart on port {port}: {e}"),
+            );
         }
     }
     switch.set_subtitle(&api_hint(ui.api.borrow().as_ref().map(|s| s.port())));
@@ -1491,13 +1730,20 @@ fn apply_new_key(ui: &Rc<Ui>, key: String, switch: &adw::SwitchRow) {
 fn set_api(ui: &Rc<Ui>, on: bool, port: u16) {
     if on {
         if let Err(e) = rebind_api(ui, port) {
-            toast(ui, &format!("Local API could not listen on port {port}: {e}"));
+            toast(
+                ui,
+                &format!("Local API could not listen on port {port}: {e}"),
+            );
         }
     } else {
         // Dropping the Server is what stops the listener.
         *ui.api.borrow_mut() = None;
     }
-    if let Err(e) = config::save_settings(&config::Settings { api_enabled: on, api_port: port }) {
+    if let Err(e) = config::save_settings(&config::Settings {
+        api_enabled: on,
+        api_port: port,
+        ..config::load_settings()
+    }) {
         toast(ui, &format!("Save failed: {e}"));
     }
 }
@@ -1554,6 +1800,7 @@ fn entry_json(ui: &Rc<Ui>, e: &Entry) -> Value {
         "download_size": e.latest.as_ref().and_then(|l| l.size),
         "release_notes": e.latest.as_ref().and_then(|l| l.notes.clone()),
         "installable": e.installable(),
+        "error": e.error,
         "auto_update": src.auto_update,
         "cli": src.cli,
         "origin": src.origin,
@@ -1568,12 +1815,20 @@ fn entry_json(ui: &Rc<Ui>, e: &Entry) -> Value {
 /// `catalog::build` it never writes the source list, so it is safe to call on
 /// a single entry (build would persist a one-entry list after a kind heal).
 fn resolve_entry(src: Source) -> Entry {
-    let (latest, corrected) = sources::resolve_latest(&src);
+    let (latest, corrected, error) = match sources::resolve_latest_checked(&src) {
+        Ok((l, k)) => (l, k, None),
+        Err(e) => (None, None, Some(e.to_string())),
+    };
     let mut source = src;
     if let Some(kind) = corrected {
         source.kind = kind;
     }
-    Entry { installed: backends::detect_installed(&source), source, latest }
+    Entry {
+        installed: backends::detect_installed(&source),
+        source,
+        latest,
+        error,
+    }
 }
 
 /// A source by id, or failing that by display name (both case-insensitive).
@@ -1586,17 +1841,20 @@ fn find_source(needle: &str) -> Option<Source> {
 }
 
 fn no_app(needle: &str) -> ApiResponse {
-    ApiResponse::error(404, &format!("no app matching '{needle}' — GET /api/apps lists them"))
+    ApiResponse::error(
+        404,
+        &format!("no app matching '{needle}' — GET /api/apps lists them"),
+    )
 }
 
 /// Merge into the saved list and refresh the window — the API's apply_import.
 fn merge_and_save(ui: &Rc<Ui>, incoming: Vec<Source>) -> ApiResponse {
-    let existing = config::load_sources().unwrap_or_default();
-    let (merged, added, updated) = config::merge(&existing, incoming);
-    match config::save_sources(&merged) {
-        Ok(()) => {
+    match config::merge_sources(incoming) {
+        Ok((added, updated, total)) => {
             refresh(ui.clone());
-            ApiResponse::ok(json!({ "ok": true, "added": added, "updated": updated, "total": merged.len() }))
+            ApiResponse::ok(
+                json!({ "ok": true, "added": added, "updated": updated, "total": total }),
+            )
         }
         Err(e) => ApiResponse::error(500, &format!("save failed: {e}")),
     }
@@ -1630,10 +1888,11 @@ fn index() -> Value {
             "GET    /api/export": "your list as a shareable config document",
             "POST   /api/export": "{path} — write it to a file",
             "POST   /api/self-install": "install this running copy (as the Install button on App Manager's row)",
+            "POST   /api/update-all": "update every installed app with an available update",
             "POST   /api/auto-update": "run the auto-update pass now",
             "POST   /api/refresh": "reload the window's list",
             "GET    /api/settings": "API settings",
-            "POST   /api/settings": "{api_enabled?, api_port?, api_key?, regenerate_key?}",
+            "POST   /api/settings": "{api_enabled?, api_port?, api_key?, regenerate_key?, theme?}",
         }
     })
 }
@@ -1674,6 +1933,7 @@ async fn dispatch(ui: Rc<Ui>, req: &ApiRequest) -> ApiResponse {
                 "self_install_offered": self_install_label(),
                 "in_flight": inflight,
                 "refreshing": *ui.busy.borrow(),
+                "updating_all": ui.updating_all.get(),
                 "api_port": ui.api.borrow().as_ref().map(|s| s.port()),
                 "config_dir": config::config_dir().display().to_string(),
             }))
@@ -1681,7 +1941,8 @@ async fn dispatch(ui: Rc<Ui>, req: &ApiRequest) -> ApiResponse {
 
         ("GET", ["apps"]) => {
             let srcs = config::load_sources().unwrap_or_default();
-            let Some(entries) = background(move || srcs.into_iter().map(resolve_entry).collect::<Vec<_>>()).await
+            let Some(entries) =
+                background(move || srcs.into_iter().map(resolve_entry).collect::<Vec<_>>()).await
             else {
                 return ApiResponse::error(500, "the catalog lookup died");
             };
@@ -1691,12 +1952,18 @@ async fn dispatch(ui: Rc<Ui>, req: &ApiRequest) -> ApiResponse {
         ("POST", ["apps"]) => {
             if let Some(src) = req.body.get("source") {
                 return match serde_json::from_value::<Source>(src.clone()) {
-                    Ok(src) => merge_and_save(&ui, vec![src]),
+                    Ok(src) => match src.validate() {
+                        Ok(()) => merge_and_save(&ui, vec![src]),
+                        Err(e) => ApiResponse::error(400, &e.to_string()),
+                    },
                     Err(e) => ApiResponse::error(400, &format!("not a valid source: {e}")),
                 };
             }
             let Some(input) = req.string("repo").or_else(|| req.string("url")) else {
-                return ApiResponse::error(400, "send {repo: \"owner/repo or URL\"} or {source: {...}}");
+                return ApiResponse::error(
+                    400,
+                    "send {repo: \"owner/repo or URL\"} or {source: {...}}",
+                );
             };
             match background(move || sources::resolve_repo(&input)).await {
                 Some(Ok(src)) => {
@@ -1712,7 +1979,9 @@ async fn dispatch(ui: Rc<Ui>, req: &ApiRequest) -> ApiResponse {
             }
         }
         ("GET", ["apps", id]) => {
-            let Some(src) = find_source(id) else { return no_app(id) };
+            let Some(src) = find_source(id) else {
+                return no_app(id);
+            };
             match background(move || resolve_entry(src)).await {
                 Some(e) => ApiResponse::ok(json!({ "ok": true, "app": entry_json(&ui, &e) })),
                 None => ApiResponse::error(500, "the lookup died"),
@@ -1720,7 +1989,9 @@ async fn dispatch(ui: Rc<Ui>, req: &ApiRequest) -> ApiResponse {
         }
         ("PATCH", ["apps", id]) => edit_source(&ui, id, req),
         ("DELETE", ["apps", id]) => {
-            let Some(src) = find_source(id) else { return no_app(id) };
+            let Some(src) = find_source(id) else {
+                return no_app(id);
+            };
             match config::remove_source(&src.id) {
                 Ok(()) => {
                     refresh(ui.clone());
@@ -1730,7 +2001,9 @@ async fn dispatch(ui: Rc<Ui>, req: &ApiRequest) -> ApiResponse {
             }
         }
         ("POST", ["apps", id, "auto-update"]) => {
-            let Some(src) = find_source(id) else { return no_app(id) };
+            let Some(src) = find_source(id) else {
+                return no_app(id);
+            };
             let Some(on) = req.bool("on") else {
                 return ApiResponse::error(400, "send {on: true|false}");
             };
@@ -1748,9 +2021,13 @@ async fn dispatch(ui: Rc<Ui>, req: &ApiRequest) -> ApiResponse {
                 "update" | "reinstall" => Action::Update,
                 "uninstall" | "remove" => Action::Remove,
                 "open" => Action::Open,
-                other => return ApiResponse::error(404, &format!("no action '{other}' — see GET /api")),
+                other => {
+                    return ApiResponse::error(404, &format!("no action '{other}' — see GET /api"))
+                }
             };
-            let Some(src) = find_source(id) else { return no_app(id) };
+            let Some(src) = find_source(id) else {
+                return no_app(id);
+            };
             let Some(entry) = background(move || resolve_entry(src)).await else {
                 return ApiResponse::error(500, "the lookup died");
             };
@@ -1771,10 +2048,18 @@ async fn dispatch(ui: Rc<Ui>, req: &ApiRequest) -> ApiResponse {
             }
         }
 
-        ("GET", ["sources"]) => ApiResponse::ok(json!({ "ok": true, "sources": config::load_sources().unwrap_or_default() })),
-        ("GET", ["follows"]) => ApiResponse::ok(json!({ "ok": true, "follows": config::load_follows() })),
+        ("GET", ["sources"]) => ApiResponse::ok(
+            json!({ "ok": true, "sources": config::load_sources().unwrap_or_default() }),
+        ),
+        ("GET", ["follows"]) => {
+            ApiResponse::ok(json!({ "ok": true, "follows": config::load_follows() }))
+        }
         ("POST", ["follow"]) => {
-            let Some(user) = req.string("user").map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) else {
+            let Some(user) = req
+                .string("user")
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+            else {
                 return ApiResponse::error(400, "send {user: \"github-username\"}");
             };
             let _ = config::add_follow(&user);
@@ -1800,22 +2085,33 @@ async fn dispatch(ui: Rc<Ui>, req: &ApiRequest) -> ApiResponse {
             let text = match (req.body.get("config"), req.string("path")) {
                 (Some(Value::String(t)), _) => Ok(t.clone()),
                 (Some(doc), _) => Ok(doc.to_string()),
-                (None, Some(path)) => std::fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}")),
-                (None, None) => Err("send {config: <document>} or {path: \"/file.json\"}".to_string()),
+                (None, Some(path)) => {
+                    std::fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))
+                }
+                (None, None) => {
+                    Err("send {config: <document>} or {path: \"/file.json\"}".to_string())
+                }
             };
             match text.map(|t| sources::parse_config(&t).map_err(|e| format!("bad config: {e}"))) {
                 Ok(Ok(list)) => merge_and_save(&ui, list),
                 Ok(Err(e)) | Err(e) => ApiResponse::error(400, &e),
             }
         }
-        ("GET", ["export"]) => ApiResponse::ok(config::config_doc(&config::load_sources().unwrap_or_default())),
+        ("GET", ["export"]) => ApiResponse::ok(config::config_doc(
+            &config::load_sources().unwrap_or_default(),
+        )),
         ("POST", ["export"]) => {
             let Some(path) = req.string("path") else {
-                return ApiResponse::error(400, "send {path: \"/file.json\"} — or GET /api/export for the document");
+                return ApiResponse::error(
+                    400,
+                    "send {path: \"/file.json\"} — or GET /api/export for the document",
+                );
             };
             let srcs = config::load_sources().unwrap_or_default();
             match config::export_config(&srcs, std::path::Path::new(&path)) {
-                Ok(()) => ApiResponse::ok(json!({ "ok": true, "path": path, "sources": srcs.len() })),
+                Ok(()) => {
+                    ApiResponse::ok(json!({ "ok": true, "path": path, "sources": srcs.len() }))
+                }
                 Err(e) => ApiResponse::error(500, &format!("export failed: {e}")),
             }
         }
@@ -1823,13 +2119,20 @@ async fn dispatch(ui: Rc<Ui>, req: &ApiRequest) -> ApiResponse {
             Ok(path) => ApiResponse::ok(json!({ "ok": true, "installed_to": path })),
             Err(e) => ApiResponse::error(500, &e),
         },
+        ("POST", ["update-all"]) => update_everything(ui.clone()).await,
         ("POST", ["auto-update"]) => {
             let srcs = config::load_sources().unwrap_or_default();
             match background(move || catalog::auto_update(&srcs)).await {
                 Some(r) => {
                     refresh(ui.clone());
-                    let failed: Vec<Value> = r.failed.iter().map(|(n, e)| json!({ "name": n, "error": e })).collect();
-                    ApiResponse::ok(json!({ "ok": r.failed.is_empty(), "updated": r.updated, "failed": failed }))
+                    let failed: Vec<Value> = r
+                        .failed
+                        .iter()
+                        .map(|(n, e)| json!({ "name": n, "error": e }))
+                        .collect();
+                    ApiResponse::ok(
+                        json!({ "ok": r.failed.is_empty(), "updated": r.updated, "failed": failed }),
+                    )
                 }
                 None => ApiResponse::error(500, "the auto-update pass died"),
             }
@@ -1841,24 +2144,40 @@ async fn dispatch(ui: Rc<Ui>, req: &ApiRequest) -> ApiResponse {
 
         ("GET", ["settings"]) => {
             let s = config::load_settings();
-            ApiResponse::ok(json!({ "ok": true, "api_enabled": s.api_enabled, "api_port": s.api_port,
-                                    "listening_on": ui.api.borrow().as_ref().map(|s| s.port()) }))
+            ApiResponse::ok(
+                json!({ "ok": true, "api_enabled": s.api_enabled, "api_port": s.api_port, "theme": s.theme,
+                                    "listening_on": ui.api.borrow().as_ref().map(|s| s.port()) }),
+            )
         }
         ("POST", ["settings"]) => api_settings(&ui, req),
 
-        (_, []) | (_, ["docs" | "status" | "apps" | "sources" | "follows" | "follow" | "discover"
+        (_, [])
+        | (
+            _,
+            ["docs" | "status" | "apps" | "sources" | "follows" | "follow" | "discover"
             | "import-official" | "import" | "export" | "self-install" | "auto-update" | "refresh"
-            | "settings", ..]) => ApiResponse::error(405, &format!("{} is not supported on {}", req.method, req.path)),
-        _ => ApiResponse::error(404, &format!("no route {} {} — GET /api lists them", req.method, req.path)),
+            | "settings" | "update-all", ..],
+        ) => ApiResponse::error(
+            405,
+            &format!("{} is not supported on {}", req.method, req.path),
+        ),
+        _ => ApiResponse::error(
+            404,
+            &format!("no route {} {} — GET /api lists them", req.method, req.path),
+        ),
     }
 }
 
 /// PATCH /api/apps/{id}: the Edit… dialog, field by field. The id stays put —
 /// it names the install on disk.
 fn edit_source(ui: &Rc<Ui>, needle: &str, req: &ApiRequest) -> ApiResponse {
-    let Some(found) = find_source(needle) else { return no_app(needle) };
+    let Some(found) = find_source(needle) else {
+        return no_app(needle);
+    };
     let mut srcs = config::load_sources().unwrap_or_default();
-    let Some(src) = srcs.iter_mut().find(|s| s.id == found.id) else { return no_app(needle) };
+    let Some(src) = srcs.iter_mut().find(|s| s.id == found.id) else {
+        return no_app(needle);
+    };
 
     if let Some(v) = req.string("name") {
         src.name = v;
@@ -1869,7 +2188,9 @@ fn edit_source(ui: &Rc<Ui>, needle: &str, req: &ApiRequest) -> ApiResponse {
     if let Some(k) = req.body.get("kind") {
         match serde_json::from_value::<Kind>(k.clone()) {
             Ok(k) => src.kind = k,
-            Err(_) => return ApiResponse::error(400, "kind must be bin, appimage, deb or tar"),
+            Err(_) => {
+                return ApiResponse::error(400, "kind must be bin, appimage, deb, tar or flatpak")
+            }
         }
     }
     if req.body.get("package").is_some() {
@@ -1879,13 +2200,20 @@ fn edit_source(ui: &Rc<Ui>, needle: &str, req: &ApiRequest) -> ApiResponse {
         src.install_path = req.string("install_path").filter(|p| !p.trim().is_empty());
     }
     if let Some(repo) = req.string("repo") {
-        src.origin = Origin::Github { repo: normalize_repo(&repo) };
+        src.origin = Origin::Github {
+            repo: normalize_repo(&repo),
+        };
     } else if let Some(url) = req.string("url") {
         src.origin = Origin::Url { url };
     } else if let Some(path) = req.string("path") {
         src.origin = Origin::Local { path };
     } else if let Some(slug) = req.string("appupdates") {
         src.origin = Origin::Appupdates { slug };
+    } else if let Some(origin) = req.body.get("origin") {
+        match serde_json::from_value(origin.clone()) {
+            Ok(origin) => src.origin = origin,
+            Err(e) => return ApiResponse::error(400, &format!("invalid origin: {e}")),
+        }
     }
     if let Some(b) = req.bool("auto_update") {
         src.auto_update = b;
@@ -1893,8 +2221,12 @@ fn edit_source(ui: &Rc<Ui>, needle: &str, req: &ApiRequest) -> ApiResponse {
     if let Some(b) = req.bool("cli") {
         src.cli = b;
     }
+    if let Err(e) = src.validate() {
+        return ApiResponse::error(400, &e.to_string());
+    }
     let edited = json!(src);
-    match config::save_sources(&srcs) {
+    let replacement = src.clone();
+    match config::replace_source(&found, replacement) {
         Ok(()) => {
             refresh(ui.clone());
             ApiResponse::ok(json!({ "ok": true, "source": edited }))
@@ -1908,6 +2240,19 @@ fn edit_source(ui: &Rc<Ui>, needle: &str, req: &ApiRequest) -> ApiResponse {
 /// to use the new one.
 fn api_settings(ui: &Rc<Ui>, req: &ApiRequest) -> ApiResponse {
     let mut s = config::load_settings();
+    if let Some(p) = req.u64("api_port") {
+        if !(1024..=65535).contains(&p) {
+            return ApiResponse::error(400, "api_port must be 1024–65535");
+        }
+    }
+    if let Some(theme) = req.string("theme") {
+        s.theme = match theme.as_str() {
+            "system" => config::Theme::System,
+            "light" => config::Theme::Light,
+            "dark" => config::Theme::Dark,
+            _ => return ApiResponse::error(400, "theme must be system, light or dark"),
+        };
+    }
     let mut key_changed = false;
     if req.bool("regenerate_key") == Some(true) {
         match api::regenerate_key() {
@@ -1941,7 +2286,13 @@ fn api_settings(ui: &Rc<Ui>, req: &ApiRequest) -> ApiResponse {
                 let _ = rebind_api(ui, p);
             }
             let stays = running.map_or("off".to_string(), |p| format!("on port {p}"));
-            return ApiResponse::error(409, &format!("could not listen on port {}: {e} — the API stays {stays}", s.api_port));
+            return ApiResponse::error(
+                409,
+                &format!(
+                    "could not listen on port {}: {e} — the API stays {stays}",
+                    s.api_port
+                ),
+            );
         }
     } else if !s.api_enabled {
         *ui.api.borrow_mut() = None;
@@ -1949,9 +2300,247 @@ fn api_settings(ui: &Rc<Ui>, req: &ApiRequest) -> ApiResponse {
     if let Err(e) = config::save_settings(&s) {
         return ApiResponse::error(500, &format!("save failed: {e}"));
     }
-    let mut body = json!({ "ok": true, "api_enabled": s.api_enabled, "api_port": s.api_port });
+    apply_theme(&s.theme);
+    let mut body = json!({ "ok": true, "api_enabled": s.api_enabled, "api_port": s.api_port, "theme": s.theme });
     if key_changed {
         body["api_key"] = json!(ui.api_key.borrow().clone());
     }
     ApiResponse::ok(body)
+}
+
+fn render(ui: &Rc<Ui>) {
+    if *ui.busy.borrow() {
+        return;
+    }
+    clear(&ui.list);
+    let entries = ui.entries.borrow();
+    let count = entries
+        .iter()
+        .filter(|e| e.status() == Status::UpdateAvailable && e.installable())
+        .count();
+    ui.update_all.set_label(&format!("Update all ({count})"));
+    ui.update_all
+        .set_sensitive(count > 0 && !ui.updating_all.get());
+    let mut visible: Vec<_> = entries
+        .iter()
+        .filter(|e| catalog::matches_view(e, &ui.search.borrow(), ui.filter.get()))
+        .cloned()
+        .collect();
+    visible.sort_by_key(|e| catalog::sort_key(e, ui.sort.get()));
+    if visible.is_empty() {
+        ui.list.append(&status_row("No matching apps"));
+    }
+    for entry in visible {
+        ui.list.append(&app_row(ui, entry));
+    }
+}
+
+async fn update_everything(ui: Rc<Ui>) -> ApiResponse {
+    if ui.updating_all.replace(true) {
+        return ApiResponse::error(409, "Update all is already running");
+    }
+    ui.update_all.set_sensitive(false);
+    toast(&ui, "Checking all apps for updates…");
+    let srcs = config::load_sources().unwrap_or_default();
+    let entries = background(move || catalog::build(&srcs)).await;
+    let mut updated = Vec::new();
+    let mut failed = Vec::new();
+    if let Some(entries) = entries {
+        for entry in entries {
+            if entry.installed.is_some() && entry.latest.is_none() {
+                failed.push(
+                    json!({"name": entry.source.name, "error": entry.error.unwrap_or_else(|| "Could not check for updates".into())}),
+                );
+            } else if entry.status() == Status::UpdateAvailable && entry.installable() {
+                let name = entry.source.name.clone();
+                match perform(ui.clone(), entry, Action::Update).await {
+                    Ok(_) => updated.push(name),
+                    Err(e) => failed.push(json!({"name": name, "error": e.message})),
+                }
+            }
+        }
+    } else {
+        failed.push(json!({"error": "Update check was interrupted"}));
+    }
+    ui.updating_all.set(false);
+    toast(
+        &ui,
+        &format!(
+            "Update all finished: {} updated, {} failed",
+            updated.len(),
+            failed.len()
+        ),
+    );
+    refresh(ui.clone());
+    ApiResponse::ok(json!({"ok": failed.is_empty(), "updated": updated, "failed": failed}))
+}
+
+fn apply_theme(theme: &config::Theme) {
+    adw::StyleManager::default().set_color_scheme(match theme {
+        config::Theme::System => adw::ColorScheme::Default,
+        config::Theme::Light => adw::ColorScheme::ForceLight,
+        config::Theme::Dark => adw::ColorScheme::ForceDark,
+    });
+}
+fn appearance_dialog(ui: Rc<Ui>) {
+    let dialog = adw::PreferencesDialog::builder()
+        .title("Appearance")
+        .build();
+    let page = adw::PreferencesPage::new();
+    let group = adw::PreferencesGroup::new();
+    let row = adw::ComboRow::builder()
+        .title("Color scheme")
+        .model(&gtk::StringList::new(&["System", "Light", "Dark"]))
+        .selected(match config::load_settings().theme {
+            config::Theme::System => 0,
+            config::Theme::Light => 1,
+            config::Theme::Dark => 2,
+        })
+        .build();
+    row.connect_selected_notify(move |row| {
+        let mut settings = config::load_settings();
+        settings.theme = match row.selected() {
+            1 => config::Theme::Light,
+            2 => config::Theme::Dark,
+            _ => config::Theme::System,
+        };
+        if config::save_settings(&settings).is_ok() {
+            apply_theme(&settings.theme);
+        }
+    });
+    group.add(&row);
+    page.add(&group);
+    dialog.add(&page);
+    dialog.present(Some(&ui.window));
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires a GTK display (GDK_BACKEND=broadway is sufficient)"]
+    fn edits_preserve_identity_origins_and_terminal_flag() {
+        // This test uses a dedicated process; never change the user's source list.
+        if std::env::var_os("LAM_UI_SANDBOX").is_none() {
+            panic!("set LAM_UI_SANDBOX and isolated HOME/XDG directories");
+        }
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.procomputation.LamTest")
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let (tx, _) = async_channel::unbounded();
+        let ui = Rc::new(Ui {
+            window: adw::ApplicationWindow::builder().application(&app).build(),
+            list: gtk::ListBox::new(),
+            toasts: adw::ToastOverlay::new(),
+            nav: adw::NavigationView::new(),
+            entries: RefCell::new(Vec::new()),
+            search: RefCell::new(String::new()),
+            filter: Cell::new(0),
+            sort: Cell::new(0),
+            updating_all: Cell::new(false),
+            update_all: gtk::Button::new(),
+            busy: RefCell::new(true),
+            inflight: RefCell::new(HashSet::new()),
+            api: RefCell::new(None),
+            api_tx: tx,
+            api_key: RefCell::new(String::new()),
+        });
+        for origin in [
+            Origin::Github {
+                repo: "example/test".into(),
+            },
+            Origin::Url {
+                url: "https://example.com/test".into(),
+            },
+            Origin::Local {
+                path: "/tmp/releases".into(),
+            },
+            Origin::Appupdates {
+                slug: "test".into(),
+            },
+            Origin::Flatpak {
+                remote: "flathub".into(),
+                app: "org.example.App".into(),
+                system: true,
+            },
+        ] {
+            let mut src = crate::test_support::source();
+            src.id = "stable.id".into();
+            src.package = Some("different-executable".into());
+            src.auto_update = true;
+            src.description = Some("Keep this".into());
+            src.origin = origin;
+            if matches!(src.origin, Origin::Flatpak { .. }) {
+                src.kind = Kind::Flatpak;
+            }
+            config::save_sources(std::slice::from_ref(&src)).unwrap();
+            source_dialog(&ui, Some(src.clone()));
+            let dialog = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<adw::MessageDialog>().ok())
+                .last()
+                .unwrap();
+            let form = dialog
+                .extra_child()
+                .unwrap()
+                .downcast::<gtk::Box>()
+                .unwrap();
+            let name = form
+                .first_child()
+                .unwrap()
+                .downcast::<gtk::Entry>()
+                .unwrap();
+            name.set_text("Changed name");
+            dialog.response("save");
+            let saved = config::load_sources().unwrap();
+            assert_eq!(saved.len(), 1);
+            let edited = &saved[0];
+            assert_eq!(edited.id, "stable.id");
+            assert!(edited.cli);
+            assert!(edited.auto_update);
+            assert_eq!(edited.name, "Changed name");
+            assert_eq!(edited.description, src.description);
+            assert_eq!(
+                serde_json::to_value(&edited.origin).unwrap(),
+                serde_json::to_value(&src.origin).unwrap()
+            );
+            dialog.close();
+        }
+        let mut src = crate::test_support::source();
+        src.name = "Zulu".into();
+        let mut other = src.clone();
+        other.id = "other".into();
+        other.name = "Alpha".into();
+        *ui.entries.borrow_mut() = vec![
+            Entry {
+                source: src,
+                installed: None,
+                latest: None,
+                error: None,
+            },
+            Entry {
+                source: other,
+                installed: None,
+                latest: None,
+                error: None,
+            },
+        ];
+        *ui.busy.borrow_mut() = false;
+        render(&ui);
+        assert_eq!(ui.list.row_at_index(0).unwrap().widget_name(), "other");
+        *ui.search.borrow_mut() = "zulu".into();
+        render(&ui);
+        assert_eq!(
+            ui.list.row_at_index(0).unwrap().widget_name(),
+            "lam-test-app"
+        );
+        assert!(ui.list.row_at_index(1).is_none());
+        apply_theme(&config::Theme::Dark);
+        assert!(adw::StyleManager::default().is_dark());
+        apply_theme(&config::Theme::Light);
+        assert!(!adw::StyleManager::default().is_dark());
+        ui.window.close();
+    }
 }

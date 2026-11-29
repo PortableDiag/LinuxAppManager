@@ -13,6 +13,8 @@ pub const UNKNOWN_VERSION: &str = "unknown";
 pub enum Kind {
     /// A `.deb` installed via apt (needs pkexec/polkit).
     Deb,
+    /// Delegate to an existing Flatpak remote, without managing its files.
+    Flatpak,
     /// An `.AppImage` dropped in ~/Applications (no root).
     AppImage,
     /// A single executable dropped in ~/.local/bin (no root). Version tracked
@@ -30,6 +32,7 @@ impl Kind {
     pub fn ext(self) -> &'static str {
         match self {
             Kind::Deb => ".deb",
+            Kind::Flatpak => ".flatpakref",
             Kind::AppImage => ".appimage",
             Kind::Bin => "",
             Kind::Tar => ".tar.gz",
@@ -50,6 +53,13 @@ pub enum Origin {
     /// A slug on the private update feed (AppUpdates): `<feed>/<slug>/latest.json`
     /// names the version, the asset URL and its SHA-256, checked before install.
     Appupdates { slug: String },
+    /// An app/ref in a configured Flatpak remote. Per-user unless system is true.
+    Flatpak {
+        remote: String,
+        app: String,
+        #[serde(default)]
+        system: bool,
+    },
 }
 
 /// One app the manager knows about.
@@ -81,6 +91,40 @@ pub struct Source {
 }
 
 impl Source {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let safe = |s: &str| {
+            !s.is_empty()
+                && s != "."
+                && s != ".."
+                && !s.starts_with('-')
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c))
+        };
+        anyhow::ensure!(safe(&self.id), "App ID must be a safe, nonempty filename");
+        anyhow::ensure!(safe(self.package_name()), "Invalid executable/package name");
+        anyhow::ensure!(!self.name.trim().is_empty(), "Name is required");
+        anyhow::ensure!(
+            (self.kind == Kind::Flatpak) == matches!(self.origin, Origin::Flatpak { .. }),
+            "Flatpak kind and Flatpak origin must be used together"
+        );
+        match &self.origin {
+            Origin::Appupdates { slug } => anyhow::ensure!(safe(slug), "Invalid update-feed slug"),
+            Origin::Flatpak { remote, app, .. } => {
+                anyhow::ensure!(
+                    safe(remote) && app.split('/').all(safe),
+                    "Invalid Flatpak remote or app ref"
+                );
+            }
+            _ => {}
+        }
+        if self.id == "com.procomputation.LinuxAppManager" {
+            anyhow::ensure!(
+                self.kind == Kind::AppImage && self.package_name() == "linux-app-manager",
+                "App Manager must keep its AppImage kind and linux-app-manager executable"
+            );
+        }
+        Ok(())
+    }
     /// dpkg package name for deb sources (falls back to `id`).
     pub fn package_name(&self) -> &str {
         self.package.as_deref().unwrap_or(&self.id)

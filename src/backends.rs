@@ -36,18 +36,40 @@ static IN_FLIGHT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// Holds an id in `IN_FLIGHT` for as long as the install runs; releases it on
 /// drop, including on an early `?` return or a panic.
-struct InFlight(String);
+struct InFlight(String, std::fs::File);
+
+fn lock_path(id: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
+    config::cache_dir().join("locks").join(hash)
+}
 
 impl InFlight {
     /// `None` when an install of this id is already running.
     fn acquire(id: &str) -> Option<Self> {
         let mut set = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        set.insert(id.to_string()).then(|| InFlight(id.to_string()))
+        if set.contains(id) {
+            return None;
+        }
+        let path = lock_path(id);
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        // Never unlink lock files: another process may already hold their inode.
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .ok()?;
+        file.try_lock().ok()?;
+        set.insert(id.to_string());
+        Some(InFlight(id.to_string(), file))
     }
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
+        let _ = self.1.unlock();
         IN_FLIGHT
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -84,6 +106,8 @@ fn running_appdir() -> Option<PathBuf> {
 ///
 /// When running as a loose binary, it is copied to ~/.local/bin as before.
 pub fn install_self() -> Result<PathBuf> {
+    let _busy = InFlight::acquire(SELF_ID)
+        .ok_or_else(|| anyhow!("App Manager is busy or its lock is unavailable"))?;
     let bundle = config::self_bundle_dir();
     let wrapper = config::localbin_dir().join("linux-app-manager");
 
@@ -92,6 +116,9 @@ pub fn install_self() -> Result<PathBuf> {
     } else {
         let exe = std::env::current_exe().context("locating the running binary")?;
         if !exe.starts_with(&bundle) {
+            if bundle.join("AppRun").is_file() {
+                return Err(anyhow!("App Manager is already bundled — reinstall from an AppImage to preserve its libraries"));
+            }
             // Loose binary → ~/.local/bin, atomic over any previous install.
             std::fs::create_dir_all(config::localbin_dir())?;
             let staged = config::localbin_dir().join(".linux-app-manager.new");
@@ -130,9 +157,7 @@ fn install_bundle_tree(tree: &Path) -> Result<()> {
     if !status.success() {
         return Err(anyhow!("copying the app bundle failed"));
     }
-    // The running copy keeps its already-mapped files even as the old dir goes.
-    let _ = std::fs::remove_dir_all(&bundle);
-    std::fs::rename(&staged, &bundle)?;
+    replace_tree(&staged, &bundle)?;
 
     // Launcher script: menu entry and $PATH both go through it. Clear the
     // AppImage variables so a copy started from inside the running AppImage
@@ -171,8 +196,10 @@ fn finish_self_install(version: &str) -> Result<()> {
     let app_dir = config::desktop_dir();
     std::fs::create_dir_all(&app_dir)?;
     let exec = config::localbin_dir().join("linux-app-manager");
-    let desktop =
-        SELF_DESKTOP.replace("Exec=linux-app-manager", &format!("Exec={}", exec.display()));
+    let desktop = SELF_DESKTOP.replace(
+        "Exec=linux-app-manager",
+        &format!("Exec={}", exec.display()),
+    );
     std::fs::write(app_dir.join(format!("{SELF_ID}.desktop")), desktop)?;
 
     std::fs::create_dir_all(config::versions_dir())?;
@@ -215,6 +242,9 @@ fn refresh_menu_caches() {
 /// found however it actually got there, regardless of its declared `kind`.
 /// (The `kind` still governs how install/update fetches it.)
 pub fn detect_installed(src: &Source) -> Option<String> {
+    if src.kind == Kind::Flatpak {
+        return crate::flatpak::installed(src);
+    }
     // 1. An explicit custom path is authoritative for this app.
     if let Some(p) = src
         .install_path
@@ -291,19 +321,24 @@ fn on_path(name: &str) -> bool {
 
 /// Download the latest release and install/update it.
 pub fn install(src: &Source, latest: &Latest) -> Result<()> {
+    src.validate()?;
     // Refuse rather than queue: a queued second install would re-download the
     // same asset and reinstall what just landed, and the caller has no way to
     // tell that from a stuck click. See IN_FLIGHT.
     let _busy = InFlight::acquire(&src.id).ok_or_else(|| {
         anyhow!(
-            "{} is already installing — wait for that to finish",
+            "{} is busy or its install lock is unavailable — try again after the current action",
             src.name
         )
     })?;
+    if src.kind == Kind::Flatpak {
+        return crate::flatpak::install(src, latest);
+    }
     std::fs::create_dir_all(config::cache_dir())?;
     let file = download(src, latest)?;
     let result = match src.kind {
         Kind::Deb => install_deb(&file),
+        Kind::Flatpak => unreachable!(),
         Kind::AppImage => install_appimage(src, latest, &file),
         Kind::Bin => install_bin(src, latest, &file),
         Kind::Tar => install_tar(src, latest, &file),
@@ -340,15 +375,19 @@ fn cleanup_foreign_artifacts(src: &Source) {
         Kind::Bin | Kind::Tar => {
             // A leftover appimage install of the same app.
             let _ = std::fs::remove_dir_all(config::apps_dir().join(&src.id));
-            let _ = std::fs::remove_file(config::appimage_dir().join(format!("{}.AppImage", src.id)));
+            let _ =
+                std::fs::remove_file(config::appimage_dir().join(format!("{}.AppImage", src.id)));
             let _ = std::fs::remove_file(version_sidecar(src));
         }
-        Kind::Deb => {}
+        Kind::Deb | Kind::Flatpak => {}
     }
 }
 
 /// Remove an installed app.
 pub fn remove(src: &Source) -> Result<()> {
+    src.validate()?;
+    let _busy = InFlight::acquire(&src.id)
+        .ok_or_else(|| anyhow!("{} is busy or its lock is unavailable", src.name))?;
     if src.id == SELF_ID {
         // Self lives as a bundle + launcher, whatever kind the list says.
         let _ = std::fs::remove_dir_all(config::self_bundle_dir());
@@ -359,6 +398,7 @@ pub fn remove(src: &Source) -> Result<()> {
         return Ok(());
     }
     match src.kind {
+        Kind::Flatpak => crate::flatpak::remove(src),
         Kind::Deb => run_pkexec(&["apt-get", "remove", "-y", src.package_name()]),
         Kind::AppImage => {
             let _ = std::fs::remove_dir_all(config::apps_dir().join(&src.id));
@@ -381,10 +421,21 @@ pub fn remove(src: &Source) -> Result<()> {
 
 /// Launch an installed app (best effort).
 pub fn open(src: &Source) -> Result<()> {
+    if src.kind == Kind::Flatpak {
+        return crate::flatpak::open(src);
+    }
+    if src.id == SELF_ID {
+        return spawn_app(&config::localbin_dir().join("linux-app-manager"));
+    }
     match src.kind {
+        Kind::Flatpak => unreachable!(),
         Kind::AppImage => {
             let unpacked = config::apps_dir().join(&src.id).join("AppRun");
-            let target = if unpacked.exists() { unpacked } else { appimage_path(src) };
+            let target = if unpacked.exists() {
+                unpacked
+            } else {
+                appimage_path(src)
+            };
             spawn_app(&target)
         }
         Kind::Bin | Kind::Tar => spawn_app(&bin_path(src)),
@@ -456,46 +507,45 @@ fn download(src: &Source, latest: &Latest) -> Result<PathBuf> {
         return Ok(PathBuf::from(path));
     }
 
-    let mut reader: Box<dyn std::io::Read + Send> =
-        if url.starts_with("https://api.github.com/") {
-            // Release-asset download via the API URL. Ask for the raw bytes,
-            // but DON'T auto-follow: the 302 points at a pre-signed URL that
-            // rejects a stray Authorization header, so we fetch the Location
-            // ourselves, unauthenticated. (Public repos need no token.)
-            let agent = ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout_connect(std::time::Duration::from_secs(10))
-                .timeout_read(std::time::Duration::from_secs(30))
-                .build();
-            let mut req = agent
-                .get(url)
-                .set("User-Agent", "LinuxAppManager")
-                .set("Accept", "application/octet-stream");
-            if let Some(token) = crate::sources::github_token() {
-                req = req.set("Authorization", &format!("Bearer {token}"));
-            }
-            let resp = req.call().context("asset request failed")?;
-            match resp.header("Location") {
-                Some(loc) => Box::new(
-                    crate::sources::http_agent()
-                        .get(loc)
-                        .set("User-Agent", "LinuxAppManager")
-                        .call()
-                        .context("asset redirect failed")?
-                        .into_reader(),
-                ),
-                None => Box::new(resp.into_reader()),
-            }
-        } else {
-            Box::new(
+    let mut reader: Box<dyn std::io::Read + Send> = if url.starts_with("https://api.github.com/") {
+        // Release-asset download via the API URL. Ask for the raw bytes,
+        // but DON'T auto-follow: the 302 points at a pre-signed URL that
+        // rejects a stray Authorization header, so we fetch the Location
+        // ourselves, unauthenticated. (Public repos need no token.)
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(std::time::Duration::from_secs(10))
+            .timeout_read(std::time::Duration::from_secs(30))
+            .build();
+        let mut req = agent
+            .get(url)
+            .set("User-Agent", "LinuxAppManager")
+            .set("Accept", "application/octet-stream");
+        if let Some(token) = crate::sources::github_token() {
+            req = req.set("Authorization", &format!("Bearer {token}"));
+        }
+        let resp = req.call().context("asset request failed")?;
+        match resp.header("Location") {
+            Some(loc) => Box::new(
                 crate::sources::http_agent()
-                    .get(url)
+                    .get(loc)
                     .set("User-Agent", "LinuxAppManager")
                     .call()
-                    .context("download request failed")?
+                    .context("asset redirect failed")?
                     .into_reader(),
-            )
-        };
+            ),
+            None => Box::new(resp.into_reader()),
+        }
+    } else {
+        Box::new(
+            crate::sources::http_agent()
+                .get(url)
+                .set("User-Agent", "LinuxAppManager")
+                .call()
+                .context("download request failed")?
+                .into_reader(),
+        )
+    };
 
     let mut out = std::fs::File::create(&dest)?;
     std::io::copy(&mut reader, &mut out)?;
@@ -510,24 +560,30 @@ fn download(src: &Source, latest: &Latest) -> Result<PathBuf> {
 /// When the origin published a SHA-256 (the update feed does, always), the file
 /// must match it and its size before anything installs it.
 fn check_download(file: &Path, latest: &Latest) -> Result<()> {
-    let Some(want) = &latest.sha256 else { return Ok(()) };
+    let Some(want) = &latest.sha256 else {
+        return Ok(());
+    };
     use sha2::{Digest, Sha256};
     let mut f = std::fs::File::open(file)?;
     let mut h = Sha256::new();
     let n = std::io::copy(&mut f, &mut h)?;
     if let Some(size) = latest.size {
         if n != size {
-            return Err(anyhow!("download is {n} bytes, the feed says {size}: not installed"));
+            return Err(anyhow!(
+                "download is {n} bytes, the feed says {size}: not installed"
+            ));
         }
     }
     let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
     if !got.eq_ignore_ascii_case(want) {
-        return Err(anyhow!("download does not match the published SHA-256: not installed"));
+        return Err(anyhow!(
+            "download does not match the published SHA-256: not installed"
+        ));
     }
     Ok(())
 }
 
-fn install_deb(file: &PathBuf) -> Result<()> {
+fn install_deb(file: &Path) -> Result<()> {
     let path = file
         .to_str()
         .ok_or_else(|| anyhow!("non-utf8 path"))?
@@ -545,7 +601,12 @@ fn install_appimage(src: &Source, latest: &Latest, file: &PathBuf) -> Result<()>
     }
     // A custom install_path means the user wants the .AppImage file itself at
     // that spot — honor it verbatim.
-    if src.install_path.as_deref().map(str::trim).is_some_and(|p| !p.is_empty()) {
+    if src
+        .install_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|p| !p.is_empty())
+    {
         let dest = appimage_path(src);
         if file != &dest {
             std::fs::copy(file, &dest)?;
@@ -557,6 +618,7 @@ fn install_appimage(src: &Source, latest: &Latest, file: &PathBuf) -> Result<()>
         perms.set_mode(0o755);
         std::fs::set_permissions(&dest, perms)?;
         write_desktop(src, &dest, None, None)?;
+        std::fs::create_dir_all(config::appimage_dir())?;
         std::fs::write(version_sidecar(src), &latest.version)?;
         refresh_menu_caches();
         return Ok(());
@@ -587,8 +649,7 @@ fn install_appimage(src: &Source, latest: &Latest, file: &PathBuf) -> Result<()>
         return Err(anyhow!("could not unpack {}", file.display()));
     }
     let dest = config::apps_dir().join(&src.id);
-    let _ = std::fs::remove_dir_all(&dest);
-    std::fs::rename(&tree, &dest)?;
+    replace_tree(&tree, &dest)?;
     let _ = std::fs::remove_dir_all(&workdir);
     if file.starts_with(config::cache_dir()) {
         let _ = std::fs::remove_file(file);
@@ -602,6 +663,7 @@ fn install_appimage(src: &Source, latest: &Latest, file: &PathBuf) -> Result<()>
         tree_icon(&dest).as_deref(),
         tree_desktop(&dest).as_deref(),
     )?;
+    std::fs::create_dir_all(config::appimage_dir())?;
     std::fs::write(version_sidecar(src), &latest.version)?;
     refresh_menu_caches();
     Ok(())
@@ -677,7 +739,10 @@ fn install_bin(src: &Source, latest: &Latest, file: &PathBuf) -> Result<()> {
     }
     let dest = bin_path(src);
     // Install into the binary's own directory (custom path or ~/.local/bin).
-    let dir = dest.parent().map(|p| p.to_path_buf()).unwrap_or_else(config::localbin_dir);
+    let dir = dest
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(config::localbin_dir);
     std::fs::create_dir_all(&dir)?;
     // Stage next to the target, then atomically rename over it. A plain copy
     // fails with ETXTBSY when replacing a running executable (e.g. the manager
@@ -714,15 +779,19 @@ fn finish_bin_install(src: &Source, dest: &Path) -> Result<()> {
 /// manage it exactly like a `bin` app. Uses the system `tar`, which
 /// auto-detects gzip/xz/zstd/bzip2 from the archive itself.
 fn install_tar(src: &Source, latest: &Latest, file: &PathBuf) -> Result<()> {
-    if latest.download_url.is_empty() {
+    if src.id == SELF_ID && config::self_bundle_dir().join("AppRun").is_file() {
         return Err(anyhow!(
-            "{} has no downloadable release tarball",
-            src.name
+            "App Manager needs an AppImage update to preserve its bundled libraries"
         ));
+    }
+    if latest.download_url.is_empty() {
+        return Err(anyhow!("{} has no downloadable release tarball", src.name));
     }
     let workdir = config::cache_dir().join(format!(".{}.extract", src.id));
     let _ = std::fs::remove_dir_all(&workdir);
     std::fs::create_dir_all(&workdir)?;
+
+    let _cleanup = TemporaryTree(workdir.clone());
 
     let status = Command::new("tar")
         .arg("-xf")
@@ -819,7 +888,12 @@ pub fn record_bin_version(src: &Source, version: &str) -> Result<()> {
     Ok(())
 }
 
-fn write_desktop(src: &Source, exec: &Path, icon: Option<&Path>, shipped: Option<&Path>) -> Result<()> {
+fn write_desktop(
+    src: &Source,
+    exec: &Path,
+    icon: Option<&Path>,
+    shipped: Option<&Path>,
+) -> Result<()> {
     let dir = config::desktop_dir();
     std::fs::create_dir_all(&dir)?;
     let mut f = std::fs::File::create(desktop_path(src))?;
@@ -864,8 +938,14 @@ struct ShippedEntry {
 }
 
 impl ShippedEntry {
-    const CARRY: &'static [&'static str] =
-        &["GenericName", "Comment", "Keywords", "MimeType", "StartupWMClass", "StartupNotify"];
+    const CARRY: &'static [&'static str] = &[
+        "GenericName",
+        "Comment",
+        "Keywords",
+        "MimeType",
+        "StartupWMClass",
+        "StartupNotify",
+    ];
 
     fn parse(text: &str) -> Self {
         let mut out = Self::default();
@@ -876,7 +956,9 @@ impl ShippedEntry {
                 in_main = line == "[Desktop Entry]";
                 continue;
             }
-            let Some((key, value)) = line.split_once('=').filter(|_| in_main) else { continue };
+            let Some((key, value)) = line.split_once('=').filter(|_| in_main) else {
+                continue;
+            };
             match key.trim() {
                 "Exec" => {
                     out.exec_args = value
@@ -969,7 +1051,13 @@ mod tests {
     fn a_download_must_match_the_published_sha256_and_size() {
         let d = std::env::temp_dir().join(format!("lam-check-{}", std::process::id()));
         std::fs::write(&d, b"hello").unwrap();
-        let mk = |sha: Option<&str>, size| Latest { version: "1".into(), download_url: String::new(), size, notes: None, sha256: sha.map(String::from) };
+        let mk = |sha: Option<&str>, size| Latest {
+            version: "1".into(),
+            download_url: String::new(),
+            size,
+            notes: None,
+            sha256: sha.map(String::from),
+        };
         let good = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
         assert!(check_download(&d, &mk(Some(good), Some(5))).is_ok());
         assert!(check_download(&d, &mk(Some(&good.to_uppercase()), None)).is_ok());
@@ -987,10 +1075,11 @@ mod tests {
         );
         assert_eq!(e.exec_args, " %F");
         assert_eq!(e.categories.as_deref(), Some("AudioVideo;Audio;"));
-        assert_eq!(e.carried, vec!["MimeType=audio/mpeg;audio/flac;".to_string()]);
+        assert_eq!(
+            e.carried,
+            vec!["MimeType=audio/mpeg;audio/flac;".to_string()]
+        );
     }
-
-    use super::*;
 
     /// A writer holding the file open makes exec fail with ETXTBSY. The retry
     /// has to outlive that writer instead of failing the install — this is the
@@ -1037,6 +1126,9 @@ mod tests {
 
     #[test]
     fn in_flight_admits_one_install_per_app() {
+        if !crate::test_support::sandbox("backends::tests::in_flight_admits_one_install_per_app") {
+            return;
+        }
         let held = InFlight::acquire("app.one").expect("first acquire wins");
         assert!(
             InFlight::acquire("app.one").is_none(),
@@ -1051,5 +1143,184 @@ mod tests {
             InFlight::acquire("app.one").is_some(),
             "the id must be released once the install finishes"
         );
+    }
+}
+
+/// Keep a recoverable old bundle until the staged tree has taken its place.
+fn replace_tree(staged: &Path, dest: &Path) -> Result<()> {
+    let backup = dest.with_file_name(format!(
+        ".{}.previous",
+        dest.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    if backup.exists() {
+        if dest.exists() {
+            std::fs::remove_dir_all(&backup)?;
+        } else {
+            std::fs::rename(&backup, dest)?;
+        }
+    }
+    let had_old = dest.exists();
+    if had_old {
+        std::fs::rename(dest, &backup)?;
+    }
+    if let Err(e) = std::fs::rename(staged, dest) {
+        if had_old {
+            std::fs::rename(&backup, dest).context("restoring previous app bundle")?;
+        }
+        return Err(e.into());
+    }
+    if had_old {
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use crate::test_support::{sandbox, source};
+    fn put(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    #[test]
+    fn lock_blocks_another_process_and_removal() {
+        if std::env::var_os("LAM_LOCK_CHILD").is_some() {
+            assert!(InFlight::acquire("lam-test-app").is_none());
+            assert!(remove(&source()).is_err());
+            return;
+        }
+        if !sandbox("backends::regression_tests::lock_blocks_another_process_and_removal") {
+            return;
+        }
+        let held = InFlight::acquire("lam-test-app").unwrap();
+        assert!(Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backends::regression_tests::lock_blocks_another_process_and_removal"
+            ])
+            .env("LAM_LOCK_CHILD", "1")
+            .status()
+            .unwrap()
+            .success());
+        drop(held);
+        assert!(InFlight::acquire("lam-test-app").is_some());
+    }
+    #[test]
+    fn detection_and_migration_follow_current_kind() {
+        if !sandbox("backends::regression_tests::detection_and_migration_follow_current_kind") {
+            return;
+        }
+        let mut src = source();
+        put(&bin_path(&src), "binary");
+        put(&bin_sidecar(&src), "1");
+        put(&version_sidecar(&src), "2");
+        assert_eq!(detect_installed(&src).as_deref(), Some("1"));
+        src.kind = Kind::AppImage;
+        put(&config::apps_dir().join(&src.id).join("AppRun"), "appimage");
+        assert_eq!(detect_installed(&src).as_deref(), Some("2"));
+        cleanup_foreign_artifacts(&src);
+        assert!(!bin_path(&src).exists());
+        assert!(!bin_sidecar(&src).exists());
+        assert_eq!(detect_installed(&src).as_deref(), Some("2"));
+        src.install_path = Some("~/custom".into());
+        assert!(
+            detect_installed(&src).is_none(),
+            "explicit path overrides other installs"
+        );
+        put(&expand_tilde("~/custom"), "custom");
+        assert_eq!(detect_installed(&src).as_deref(), Some("2"));
+        src.install_path = None;
+        src.kind = Kind::Bin;
+        put(&bin_path(&src), "new binary");
+        put(&bin_sidecar(&src), "3");
+        cleanup_foreign_artifacts(&src);
+        assert!(!version_sidecar(&src).exists());
+        assert!(!config::apps_dir().join(&src.id).exists());
+        assert_eq!(detect_installed(&src).as_deref(), Some("3"));
+    }
+    #[test]
+    fn self_bundle_survives_kind_cleanup_and_wrong_package() {
+        if !sandbox(
+            "backends::regression_tests::self_bundle_survives_kind_cleanup_and_wrong_package",
+        ) {
+            return;
+        }
+        let mut src = source();
+        src.id = SELF_ID.into();
+        src.package = Some("linux-app-manager".into());
+        let wrapper = config::localbin_dir().join("linux-app-manager");
+        put(&wrapper, "launcher");
+        put(&config::self_bundle_dir().join("AppRun"), "bundle");
+        put(&bin_sidecar(&src), "0.1.20");
+        let latest = Latest {
+            version: "9".into(),
+            download_url: "file:///unused".into(),
+            size: None,
+            notes: None,
+            sha256: None,
+        };
+        assert!(
+            install_self().is_err(),
+            "a loose development binary must not replace a bundled install"
+        );
+        assert!(install_bin(&src, &latest, &wrapper).is_err());
+        assert!(install_tar(&src, &latest, &wrapper).is_err());
+        src.kind = Kind::AppImage;
+        cleanup_foreign_artifacts(&src);
+        assert_eq!(std::fs::read_to_string(&wrapper).unwrap(), "launcher");
+        assert_eq!(
+            std::fs::read_to_string(bin_sidecar(&src)).unwrap(),
+            "0.1.20"
+        );
+        assert!(src.validate().is_ok());
+        src.package = Some("other".into());
+        assert!(src.validate().is_err());
+    }
+    #[test]
+    fn failed_bundle_swap_restores_previous_install() {
+        if !sandbox("backends::regression_tests::failed_bundle_swap_restores_previous_install") {
+            return;
+        }
+        let root = config::cache_dir();
+        let dest = root.join("app");
+        put(&dest.join("AppRun"), "old");
+        assert!(replace_tree(&root.join("missing"), &dest).is_err());
+        assert_eq!(std::fs::read_to_string(dest.join("AppRun")).unwrap(), "old");
+        put(&root.join("new/AppRun"), "new");
+        replace_tree(&root.join("new"), &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("AppRun")).unwrap(), "new");
+        assert!(!dest.with_file_name(".app.previous").exists());
+    }
+    #[test]
+    fn bin_update_replaces_a_running_executable() {
+        if !sandbox("backends::regression_tests::bin_update_replaces_a_running_executable") {
+            return;
+        }
+        let src = source();
+        let dest = bin_path(&src);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::copy("/bin/sleep", &dest).unwrap();
+        let mut running = Command::new(&dest).arg("10").spawn().unwrap();
+        let latest = Latest {
+            version: "2".into(),
+            download_url: "file:///bin/true".into(),
+            size: None,
+            notes: None,
+            sha256: None,
+        };
+        let result = install_bin(&src, &latest, &PathBuf::from("/bin/true"));
+        let _ = running.kill();
+        let _ = running.wait();
+        result.unwrap();
+        assert!(Command::new(&dest).status().unwrap().success());
+        assert_eq!(detect_installed(&src).as_deref(), Some("2"));
+    }
+}
+
+struct TemporaryTree(PathBuf);
+impl Drop for TemporaryTree {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }

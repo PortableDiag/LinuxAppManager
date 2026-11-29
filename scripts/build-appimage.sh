@@ -13,26 +13,32 @@ set -euo pipefail
 
 APP_ID=com.procomputation.LinuxAppManager
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/cargo-target/linux-app-manager}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/target}"
+TARGET_DIR="$CARGO_TARGET_DIR"
 BIN="$TARGET_DIR/release/linux-app-manager"
-# The repo lives on an exfat volume, which supports neither the symlinks nor the
-# permission bits linuxdeploy needs for an AppDir. Assemble on a native fs under
-# ~/.cache and copy only the finished single-file AppImage back into the repo.
-TOOLS="$HOME/.cache/linux-app-manager/appimage-tools"
-WORK="$HOME/.cache/linux-app-manager/appimage-build"
+TOOLS="$REPO/target/appimage-tools"
+WORK="$REPO/target/appimage-build"
 APPDIR="$WORK/AppDir"
 DIST="$REPO/dist"
+export TMPDIR="${TMPDIR:-$REPO/target/tmp}"
+mkdir -p "$TMPDIR"
 
 # AppImage tools are themselves AppImages — extract-and-run avoids needing FUSE.
 export APPIMAGE_EXTRACT_AND_RUN=1
 # Tell the GTK plugin we are a GTK4 app (it otherwise guesses).
 export DEPLOY_GTK_VERSION=4
 
-fetch() {  # fetch URL DEST (skip if present)
-  local url="$1" dest="$2"
-  [ -f "$dest" ] && return 0
-  echo "  ↓ $(basename "$dest")"
-  curl -f#L --retry 3 -o "$dest" "$url"
+fetch() {  # fetch URL DEST SHA256; verify cached tools too
+  local url="$1" dest="$2" sha="$3"
+  if [ ! -f "$dest" ]; then
+    echo "  ↓ $(basename "$dest")"
+    curl -f#L --retry 3 -H 'Accept: application/octet-stream' -o "$dest.part" "$url"
+    mv "$dest.part" "$dest"
+  fi
+  if ! printf '%s  %s\n' "$sha" "$dest" | sha256sum --check --status; then
+    echo "error: tool checksum mismatch: $dest" >&2
+    return 1
+  fi
   chmod +x "$dest"
 }
 
@@ -42,12 +48,13 @@ cargo build --release --manifest-path "$REPO/Cargo.toml"
 
 echo "==> Fetching bundling tools into $TOOLS"
 mkdir -p "$TOOLS"
-fetch "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage" \
-      "$TOOLS/linuxdeploy-x86_64.AppImage"
-fetch "https://github.com/linuxdeploy/linuxdeploy-plugin-gtk/raw/master/linuxdeploy-plugin-gtk.sh" \
-      "$TOOLS/linuxdeploy-plugin-gtk.sh"
-fetch "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" \
-      "$TOOLS/appimagetool-x86_64.AppImage"
+# Immutable release-asset IDs + checksums, and a pinned GTK plugin commit.
+fetch "https://api.github.com/repos/linuxdeploy/linuxdeploy/releases/assets/699514588" \
+      "$TOOLS/linuxdeploy-x86_64.AppImage" "df908b19f1ed1cdafa79508d415aa12d6c56ce4d56d4149aa8c09286718706e5"
+fetch "https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/7a3fbc31a9e5075073ff8790f26effbac5f84453/linuxdeploy-plugin-gtk.sh" \
+      "$TOOLS/linuxdeploy-plugin-gtk.sh" "b0f4cbc684a0103a9651f0955b635eaea0096b3a66c0f5a2c2aa337960375171"
+fetch "https://api.github.com/repos/AppImage/appimagetool/releases/assets/715388534" \
+      "$TOOLS/appimagetool-x86_64.AppImage" "e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03"
 
 echo "==> Assembling AppDir"
 rm -rf "$WORK"
@@ -73,7 +80,7 @@ echo "==> Packing AppImage"
 
 mkdir -p "$DIST"
 OUT="$DIST/LinuxAppManager-x86_64.AppImage"
-# cp (not mv) — final .AppImage is a plain file, fine to land on the exfat repo.
+# Keep the distributable in dist/.
 cp -f "$WORK/LinuxAppManager-x86_64.AppImage" "$OUT"
 chmod +x "$OUT"
 echo

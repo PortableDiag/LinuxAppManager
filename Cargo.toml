@@ -1,6 +1,6 @@
 [package]
 name = "linux-app-manager"
-version = "0.1.20"
+version = "0.1.21"
 edition = "2021"
 description = "A private sideload/catalog manager for your own Linux apps"
 license = "MIT"

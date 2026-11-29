@@ -23,11 +23,12 @@ pub fn http_agent() -> ureq::Agent {
 /// is a corrected `kind` when the stored one no longer matches any release
 /// asset (e.g. the author switched a tarball release to a bare binary) — the
 /// caller persists it so the entry self-heals.
-pub fn resolve_latest(src: &Source) -> (Option<Latest>, Option<Kind>) {
+pub fn resolve_latest_checked(src: &Source) -> Result<(Option<Latest>, Option<Kind>)> {
     match &src.origin {
-        Origin::Github { repo } => github_latest(src, repo).unwrap_or((None, None)),
-        Origin::Local { path } => (local_latest(Path::new(path), src), None),
-        Origin::Url { url } => (
+        Origin::Flatpak { .. } => Ok((Some(crate::flatpak::latest(src)?), None)),
+        Origin::Github { repo } => github_latest(src, repo),
+        Origin::Local { path } => Ok((local_latest(Path::new(path), src), None)),
+        Origin::Url { url } => Ok((
             Some(Latest {
                 version: "latest".to_string(),
                 download_url: url.clone(),
@@ -36,8 +37,8 @@ pub fn resolve_latest(src: &Source) -> (Option<Latest>, Option<Kind>) {
                 sha256: None,
             }),
             None,
-        ),
-        Origin::Appupdates { slug } => (appupdates_latest(src, slug).ok().flatten(), None),
+        )),
+        Origin::Appupdates { slug } => Ok((appupdates_latest(src, slug)?, None)),
     }
 }
 
@@ -46,9 +47,17 @@ pub const APPUPDATES_FEED: &str = "https://updates.procomputation.com";
 
 fn appupdates_latest(src: &Source, slug: &str) -> Result<Option<Latest>> {
     let url = format!("{APPUPDATES_FEED}/{slug}/latest.json");
-    let resp = http_agent().get(&url).set("User-Agent", "LinuxAppManager").call()?;
+    let resp = http_agent()
+        .get(&url)
+        .set("User-Agent", "LinuxAppManager")
+        .call()?;
     let json: serde_json::Value = resp.into_json()?;
-    Ok(parse_appupdates(&json, src.kind, slug, std::env::consts::ARCH))
+    Ok(parse_appupdates(
+        &json,
+        src.kind,
+        slug,
+        std::env::consts::ARCH,
+    ))
 }
 
 /// The feed's asset key for this machine: `<kind>-<arch>` (`appimage-x86_64`).
@@ -58,6 +67,7 @@ fn appupdates_key(kind: Kind, arch: &str) -> Option<String> {
         Kind::Deb => "deb",
         Kind::Tar => "tar",
         Kind::Bin => "bin",
+        Kind::Flatpak => return None,
     };
     Some(format!("{k}-{arch}"))
 }
@@ -65,8 +75,16 @@ fn appupdates_key(kind: Kind, arch: &str) -> Option<String> {
 /// Reads `{"version_name", "assets": {"<kind>-<arch>": {"url", "sha256", "size"}}}`.
 /// Refused (None) unless the URL is under this slug's folder on the feed and a
 /// 64-hex SHA-256 is given: an entry with no checksum is never installed.
-pub fn parse_appupdates(json: &serde_json::Value, kind: Kind, slug: &str, arch: &str) -> Option<Latest> {
-    let version = json["version_name"].as_str()?.trim_start_matches('v').to_string();
+pub fn parse_appupdates(
+    json: &serde_json::Value,
+    kind: Kind,
+    slug: &str,
+    arch: &str,
+) -> Option<Latest> {
+    let version = json["version_name"]
+        .as_str()?
+        .trim_start_matches('v')
+        .to_string();
     let key = appupdates_key(kind, arch)?;
     let a = json["assets"].get(&key)?;
     let url = a["url"].as_str()?;
@@ -88,16 +106,7 @@ pub fn parse_appupdates(json: &serde_json::Value, kind: Kind, slug: &str, arch: 
 
 fn github_latest(src: &Source, repo: &str) -> Result<(Option<Latest>, Option<Kind>)> {
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let mut req = http_agent().get(&url)
-        .set("User-Agent", "LinuxAppManager")
-        .set("Accept", "application/vnd.github+json");
-    // Anonymous by default (public repos); an optional env token is sent only if
-    // the user set one — never the gh login. See github_token().
-    if let Some(token) = github_token() {
-        req = req.set("Authorization", &format!("Bearer {token}"));
-    }
-    let resp = req.call()?;
-    let json: serde_json::Value = resp.into_json()?;
+    let json = gh_get(&url)?;
 
     let version = json["tag_name"]
         .as_str()
@@ -116,7 +125,10 @@ fn github_latest(src: &Source, repo: &str) -> Result<(Option<Latest>, Option<Kin
     if asset.is_none() {
         if let Some(k) = detect_kind(&assets, src.package_name()) {
             if k != src.kind {
-                let healed = Source { kind: k, ..src.clone() };
+                let healed = Source {
+                    kind: k,
+                    ..src.clone()
+                };
                 asset = pick_asset(&assets, &healed);
                 corrected = Some(k);
             }
@@ -157,7 +169,11 @@ fn github_latest(src: &Source, repo: &str) -> Result<(Option<Latest>, Option<Kin
 /// official form); extra keys are ignored.
 pub fn parse_config(text: &str) -> Result<Vec<Source>> {
     let v: serde_json::Value = serde_json::from_str(text)?;
-    let arr = if v.is_array() { v } else { v["sources"].clone() };
+    let arr = if v.is_array() {
+        v
+    } else {
+        v["sources"].clone()
+    };
     Ok(serde_json::from_value(arr)?)
 }
 
@@ -175,14 +191,11 @@ pub fn fetch_official() -> Result<Official> {
         config::OFFICIAL_REPO,
         config::OFFICIAL_PATH
     );
-    let mut req = http_agent().get(&url)
-        .set("User-Agent", "LinuxAppManager")
-        .set("Accept", "application/vnd.github.raw+json");
-    if let Some(token) = github_token() {
-        req = req.set("Authorization", &format!("Bearer {token}"));
-    }
-    let text = req.call()?.into_string()?;
-    Ok(Official { follows: parse_follows(&text), sources: parse_config(&text)? })
+    let text = crate::http_cache::get(&url, "application/vnd.github.raw+json")?;
+    Ok(Official {
+        follows: parse_follows(&text),
+        sources: parse_config(&text)?,
+    })
 }
 
 /// The `follow` accounts declared in a config document (empty if none / bad).
@@ -215,7 +228,7 @@ pub fn import_official() -> Result<Vec<Source>> {
         official.sources.iter().filter_map(&repo_of).collect();
     let mut out = official.sources.clone();
     for s in discover_follows(&official.follows) {
-        if repo_of(&s).map_or(true, |r| !curated.contains(&r)) {
+        if repo_of(&s).is_none_or(|r| !curated.contains(&r)) {
             out.push(s);
         }
     }
@@ -247,8 +260,8 @@ const HOST_ARCH: &[&str] = &["aarch64", "arm64"];
 const HOST_ARCH: &[&str] = &[];
 
 const ARCH_TOKENS: &[&str] = &[
-    "x86_64", "amd64", "x64", "aarch64", "arm64", "armv7l", "armv7", "armhf",
-    "arm", "i686", "i386", "ppc64le", "ppc64", "s390x", "riscv64",
+    "x86_64", "amd64", "x64", "aarch64", "arm64", "armv7l", "armv7", "armhf", "arm", "i686",
+    "i386", "ppc64le", "ppc64", "s390x", "riscv64",
 ];
 
 fn asset_name(a: &serde_json::Value) -> String {
@@ -273,16 +286,50 @@ fn is_bare_binary(name: &str) -> bool {
     const NON_BINARY: &[&str] = &[
         // packages / archives (deb/appimage/tar handled by their own pickers,
         // but listed here so the bin fallback never grabs them)
-        ".deb", ".rpm", ".appimage", ".flatpak", ".snap", ".zip", ".7z",
-        ".gz", ".xz", ".zst", ".bz2",
+        ".deb",
+        ".rpm",
+        ".appimage",
+        ".flatpak",
+        ".snap",
+        ".zip",
+        ".7z",
+        ".gz",
+        ".xz",
+        ".zst",
+        ".bz2",
         // checksums / signatures / metadata
-        ".sha256", ".sha512", ".sha1", ".md5", ".asc", ".sig", ".minisig",
-        ".gpg", ".pem", ".sbom", ".spdx", ".json", ".yml", ".yaml",
+        ".sha256",
+        ".sha512",
+        ".sha1",
+        ".md5",
+        ".asc",
+        ".sig",
+        ".minisig",
+        ".gpg",
+        ".pem",
+        ".sbom",
+        ".spdx",
+        ".json",
+        ".yml",
+        ".yaml",
         // docs / images
-        ".txt", ".md", ".log", ".pdf", ".png", ".jpg", ".jpeg", ".gif",
-        ".svg", ".ico",
+        ".txt",
+        ".md",
+        ".log",
+        ".pdf",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".svg",
+        ".ico",
         // other-OS installers
-        ".exe", ".msi", ".dmg", ".pkg", ".apk", ".blockmap",
+        ".exe",
+        ".msi",
+        ".dmg",
+        ".pkg",
+        ".apk",
+        ".blockmap",
     ];
     !NON_BINARY.iter().any(|ext| name.ends_with(ext))
 }
@@ -332,6 +379,7 @@ fn best_by_arch_strict<'a>(cands: &[&'a serde_json::Value]) -> Option<&'a serde_
 /// like its executable (or any extension-less asset).
 fn pick_asset<'a>(assets: &'a [serde_json::Value], src: &Source) -> Option<&'a serde_json::Value> {
     let cands: Vec<&serde_json::Value> = match src.kind {
+        Kind::Flatpak => return None,
         Kind::Deb | Kind::AppImage => {
             let ext = src.kind.ext();
             assets
@@ -377,9 +425,7 @@ pub fn follow_user(user: &str) -> Result<Vec<Source>> {
     // The user's public repos (anonymous API — no gh login used).
     let repos = gh_repo_pages(&format!("https://api.github.com/users/{user}/repos"));
     if repos.is_empty() {
-        return Err(anyhow::anyhow!(
-            "no public repos found for '{user}'"
-        ));
+        return Err(anyhow::anyhow!("no public repos found for '{user}'"));
     }
 
     // Don't re-add repos already tracked (even under a different id, e.g. a
@@ -402,7 +448,11 @@ pub fn follow_user(user: &str) -> Result<Vec<Source>> {
             if already.contains(&full.to_lowercase()) {
                 return None;
             }
-            Some((full.to_string(), name.to_string(), r["description"].as_str().map(str::to_string)))
+            Some((
+                full.to_string(),
+                name.to_string(),
+                r["description"].as_str().map(str::to_string),
+            ))
         })
         .collect();
 
@@ -412,12 +462,14 @@ pub fn follow_user(user: &str) -> Result<Vec<Source>> {
     use std::sync::Mutex;
     let out = Mutex::new(Vec::new());
     let next = AtomicUsize::new(0);
-    let workers = candidates.len().min(8).max(1);
+    let workers = candidates.len().clamp(1, 8);
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some((full, name, desc)) = candidates.get(i) else { break };
+                let Some((full, name, desc)) = candidates.get(i) else {
+                    break;
+                };
                 if let Some(kind) = detect_installable(full, name) {
                     out.lock().unwrap().push(Source {
                         id: name.clone(),
@@ -456,14 +508,7 @@ fn gh_repo_pages(base: &str) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     for page in 1..=10 {
         let url = format!("{base}{sep}per_page=100&page={page}");
-        let mut req = http_agent().get(&url)
-            .set("User-Agent", "LinuxAppManager")
-            .set("Accept", "application/vnd.github+json");
-        if let Some(t) = github_token() {
-            req = req.set("Authorization", &format!("Bearer {t}"));
-        }
-        let Ok(resp) = req.call() else { break };
-        let Ok(json) = resp.into_json::<serde_json::Value>() else { break };
+        let Ok(json) = gh_get(&url) else { break };
         let items = json.as_array().cloned().unwrap_or_default();
         let n = items.len();
         out.extend(items);
@@ -478,13 +523,7 @@ fn gh_repo_pages(base: &str) -> Vec<serde_json::Value> {
 /// release, then delegates to `detect_kind` on its assets.
 fn detect_installable(repo: &str, exec: &str) -> Option<Kind> {
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let mut req = http_agent().get(&url)
-        .set("User-Agent", "LinuxAppManager")
-        .set("Accept", "application/vnd.github+json");
-    if let Some(t) = github_token() {
-        req = req.set("Authorization", &format!("Bearer {t}"));
-    }
-    let json: serde_json::Value = req.call().ok()?.into_json().ok()?;
+    let json = gh_get(&url).ok()?;
     let assets = json["assets"].as_array()?;
     detect_kind(assets, exec)
 }
@@ -494,28 +533,38 @@ fn detect_installable(repo: &str, exec: &str) -> Option<Kind> {
 /// then any extension-less binary. Operates on already-fetched assets, so
 /// callers that already hold the release JSON incur no extra request.
 pub fn detect_kind(assets: &[serde_json::Value], exec: &str) -> Option<Kind> {
-    let bin_exact: Vec<&serde_json::Value> =
-        assets.iter().filter(|a| a["name"].as_str() == Some(exec)).collect();
+    let bin_exact: Vec<&serde_json::Value> = assets
+        .iter()
+        .filter(|a| a["name"].as_str() == Some(exec))
+        .collect();
     if best_by_arch_strict(&bin_exact).is_some() {
         return Some(Kind::Bin);
     }
-    let appimg: Vec<&serde_json::Value> =
-        assets.iter().filter(|a| asset_name(a).ends_with(".appimage")).collect();
+    let appimg: Vec<&serde_json::Value> = assets
+        .iter()
+        .filter(|a| asset_name(a).ends_with(".appimage"))
+        .collect();
     if best_by_arch_strict(&appimg).is_some() {
         return Some(Kind::AppImage);
     }
-    let debs: Vec<&serde_json::Value> =
-        assets.iter().filter(|a| asset_name(a).ends_with(".deb")).collect();
+    let debs: Vec<&serde_json::Value> = assets
+        .iter()
+        .filter(|a| asset_name(a).ends_with(".deb"))
+        .collect();
     if best_by_arch_strict(&debs).is_some() {
         return Some(Kind::Deb);
     }
-    let tars: Vec<&serde_json::Value> =
-        assets.iter().filter(|a| is_tarball(&asset_name(a))).collect();
+    let tars: Vec<&serde_json::Value> = assets
+        .iter()
+        .filter(|a| is_tarball(&asset_name(a)))
+        .collect();
     if best_by_arch_strict(&tars).is_some() {
         return Some(Kind::Tar);
     }
-    let nodot: Vec<&serde_json::Value> =
-        assets.iter().filter(|a| is_bare_binary(&asset_name(a))).collect();
+    let nodot: Vec<&serde_json::Value> = assets
+        .iter()
+        .filter(|a| is_bare_binary(&asset_name(a)))
+        .collect();
     if best_by_arch_strict(&nodot).is_some() {
         return Some(Kind::Bin);
     }
@@ -526,8 +575,8 @@ pub fn detect_kind(assets: &[serde_json::Value], exec: &str) -> Option<Kind> {
 /// description, and installable kind. Falls back to `bin` when no installable
 /// release asset is found (the user can Edit… to adjust).
 pub fn resolve_repo(input: &str) -> Result<Source> {
-    let repo = parse_repo(input)
-        .ok_or_else(|| anyhow::anyhow!("not a GitHub owner/repo or URL"))?;
+    let repo =
+        parse_repo(input).ok_or_else(|| anyhow::anyhow!("not a GitHub owner/repo or URL"))?;
     let info = gh_get(&format!("https://api.github.com/repos/{repo}"))?;
     let name = info["name"]
         .as_str()
@@ -563,130 +612,10 @@ fn parse_repo(input: &str) -> Option<String> {
 
 /// GET a GitHub API endpoint as JSON, with the user's token if available.
 fn gh_get(url: &str) -> Result<serde_json::Value> {
-    let mut req = http_agent().get(url)
-        .set("User-Agent", "LinuxAppManager")
-        .set("Accept", "application/vnd.github+json");
-    if let Some(t) = github_token() {
-        req = req.set("Authorization", &format!("Bearer {t}"));
-    }
-    Ok(req.call()?.into_json()?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::{Kind, Origin, Source};
-
-    fn feed(url: &str, sha: &str) -> serde_json::Value {
-        serde_json::json!({"version_code": 8002, "version_name": "0.8.2",
-            "assets": {"appimage-x86_64": {"url": url, "sha256": sha, "size": 5}}})
-    }
-    const SHA: &str = "6f5f63afb3df294936ec166c2b73da5b70d524fb29bda6d9f92d696317525f17";
-
-    #[test]
-    fn appupdates_reads_the_feed() {
-        let l = parse_appupdates(&feed("https://updates.procomputation.com/gapless/Gapless-0.8.2-x86_64.AppImage", SHA),
-            Kind::AppImage, "gapless", "x86_64").unwrap();
-        assert_eq!(l.version, "0.8.2");
-        assert_eq!(l.size, Some(5));
-        assert_eq!(l.sha256.as_deref(), Some(SHA));
-    }
-
-    #[test]
-    fn appupdates_refuses_what_it_cannot_check() {
-        let ok = "https://updates.procomputation.com/gapless/G.AppImage";
-        // another slug's folder, another host, no checksum, a short one, another arch, another kind
-        assert!(parse_appupdates(&feed("https://updates.procomputation.com/other/G.AppImage", SHA), Kind::AppImage, "gapless", "x86_64").is_none());
-        assert!(parse_appupdates(&feed("https://evil.example/gapless/G.AppImage", SHA), Kind::AppImage, "gapless", "x86_64").is_none());
-        assert!(parse_appupdates(&feed(ok, ""), Kind::AppImage, "gapless", "x86_64").is_none());
-        assert!(parse_appupdates(&feed(ok, "abc"), Kind::AppImage, "gapless", "x86_64").is_none());
-        assert!(parse_appupdates(&feed(ok, SHA), Kind::AppImage, "gapless", "aarch64").is_none());
-        assert!(parse_appupdates(&feed(ok, SHA), Kind::Deb, "gapless", "x86_64").is_none());
-    }
-
-    #[test]
-    fn parses_repo_forms() {
-        assert_eq!(parse_repo("owner/repo").as_deref(), Some("owner/repo"));
-        assert_eq!(parse_repo("https://github.com/owner/repo").as_deref(), Some("owner/repo"));
-        assert_eq!(
-            parse_repo("github.com/owner/repo/releases/tag/v1").as_deref(),
-            Some("owner/repo")
-        );
-        assert_eq!(parse_repo("just-a-word"), None);
-    }
-
-    fn assets(names: &[&str]) -> Vec<serde_json::Value> {
-        names
-            .iter()
-            .map(|n| serde_json::json!({ "name": n }))
-            .collect()
-    }
-
-    #[test]
-    #[cfg(target_arch = "x86_64")]
-    fn picks_host_arch_deb() {
-        let src = Source {
-            id: "tabby".into(),
-            name: "Tabby".into(),
-            description: None,
-            kind: Kind::Deb,
-            origin: Origin::Github { repo: "Eugeny/tabby".into() },
-            package: Some("tabby".into()),
-            install_path: None,
-            auto_update: false,
-            cli: false,
-        };
-        // arm64 deb listed first must NOT win on x86_64.
-        let a = assets(&[
-            "tabby-1.0-linux-arm64.deb",
-            "tabby-1.0-linux-armv7l.deb",
-            "tabby-1.0-linux-x64.deb",
-        ]);
-        let picked = pick_asset(&a, &src).unwrap();
-        assert_eq!(picked["name"], "tabby-1.0-linux-x64.deb");
-    }
-
-    #[test]
-    #[cfg(target_arch = "x86_64")]
-    fn detects_versioned_bare_binary() {
-        // trellis ships one asset: a bare binary whose *version* carries dots.
-        // The old "has no dot" test wrongly rejected it as uninstallable.
-        let a = assets(&["trellis-0.16.2-linux-x86_64"]);
-        assert_eq!(detect_kind(&a, "trellis"), Some(Kind::Bin));
-
-        // And it must be pickable once the kind is bin.
-        let src = Source {
-            id: "trellis".into(),
-            name: "trellis".into(),
-            description: None,
-            kind: Kind::Bin,
-            origin: Origin::Github { repo: "PortableDiag/trellis".into() },
-            package: Some("trellis".into()),
-            install_path: None,
-            auto_update: false,
-            cli: false,
-        };
-        assert_eq!(pick_asset(&a, &src).unwrap()["name"], "trellis-0.16.2-linux-x86_64");
-    }
-
-    #[test]
-    fn parses_follow_directive() {
-        let doc = r#"{ "version": 1, "follow": ["PortableDiag", " ", "Other"],
-                       "sources": [] }"#;
-        assert_eq!(parse_follows(doc), vec!["PortableDiag", "Other"]);
-        // Absent / array-form configs yield no follows, never an error.
-        assert!(parse_follows(r#"{ "sources": [] }"#).is_empty());
-        assert!(parse_follows("[]").is_empty());
-    }
-
-    #[test]
-    fn sidecars_are_not_binaries() {
-        // A checksum/signature next to a versioned binary must not be mistaken
-        // for the executable.
-        assert!(!is_bare_binary("trellis-0.16.2-linux-x86_64.sha256"));
-        assert!(!is_bare_binary("trellis-0.16.2.tar.gz"));
-        assert!(is_bare_binary("trellis-0.16.2-linux-x86_64"));
-    }
+    Ok(serde_json::from_str(&crate::http_cache::get(
+        url,
+        "application/vnd.github+json",
+    )?)?)
 }
 
 /// Highest-versioned matching file in a local folder.
@@ -719,8 +648,164 @@ fn local_latest(dir: &Path, src: &Source) -> Option<Latest> {
 
 /// Pull a version-looking token out of a filename, else "0".
 fn version_from_filename(name: &str) -> String {
-    name.split(|c: char| c == '-' || c == '_')
-        .find(|part| part.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
-        .map(|s| s.trim_end_matches(".deb").trim_end_matches(".appimage").to_string())
+    name.split(['-', '_'])
+        .find(|part| {
+            part.chars()
+                .next()
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false)
+        })
+        .map(|s| {
+            s.trim_end_matches(".deb")
+                .trim_end_matches(".appimage")
+                .to_string()
+        })
         .unwrap_or_else(|| "0".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Kind, Origin, Source};
+
+    fn feed(url: &str, sha: &str) -> serde_json::Value {
+        serde_json::json!({"version_code": 8002, "version_name": "0.8.2",
+            "assets": {"appimage-x86_64": {"url": url, "sha256": sha, "size": 5}}})
+    }
+    const SHA: &str = "6f5f63afb3df294936ec166c2b73da5b70d524fb29bda6d9f92d696317525f17";
+
+    #[test]
+    fn appupdates_reads_the_feed() {
+        let l = parse_appupdates(
+            &feed(
+                "https://updates.procomputation.com/gapless/Gapless-0.8.2-x86_64.AppImage",
+                SHA,
+            ),
+            Kind::AppImage,
+            "gapless",
+            "x86_64",
+        )
+        .unwrap();
+        assert_eq!(l.version, "0.8.2");
+        assert_eq!(l.size, Some(5));
+        assert_eq!(l.sha256.as_deref(), Some(SHA));
+    }
+
+    #[test]
+    fn appupdates_refuses_what_it_cannot_check() {
+        let ok = "https://updates.procomputation.com/gapless/G.AppImage";
+        // another slug's folder, another host, no checksum, a short one, another arch, another kind
+        assert!(parse_appupdates(
+            &feed("https://updates.procomputation.com/other/G.AppImage", SHA),
+            Kind::AppImage,
+            "gapless",
+            "x86_64"
+        )
+        .is_none());
+        assert!(parse_appupdates(
+            &feed("https://evil.example/gapless/G.AppImage", SHA),
+            Kind::AppImage,
+            "gapless",
+            "x86_64"
+        )
+        .is_none());
+        assert!(parse_appupdates(&feed(ok, ""), Kind::AppImage, "gapless", "x86_64").is_none());
+        assert!(parse_appupdates(&feed(ok, "abc"), Kind::AppImage, "gapless", "x86_64").is_none());
+        assert!(parse_appupdates(&feed(ok, SHA), Kind::AppImage, "gapless", "aarch64").is_none());
+        assert!(parse_appupdates(&feed(ok, SHA), Kind::Deb, "gapless", "x86_64").is_none());
+    }
+
+    #[test]
+    fn parses_repo_forms() {
+        assert_eq!(parse_repo("owner/repo").as_deref(), Some("owner/repo"));
+        assert_eq!(
+            parse_repo("https://github.com/owner/repo").as_deref(),
+            Some("owner/repo")
+        );
+        assert_eq!(
+            parse_repo("github.com/owner/repo/releases/tag/v1").as_deref(),
+            Some("owner/repo")
+        );
+        assert_eq!(parse_repo("just-a-word"), None);
+    }
+
+    fn assets(names: &[&str]) -> Vec<serde_json::Value> {
+        names
+            .iter()
+            .map(|n| serde_json::json!({ "name": n }))
+            .collect()
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn picks_host_arch_deb() {
+        let src = Source {
+            id: "tabby".into(),
+            name: "Tabby".into(),
+            description: None,
+            kind: Kind::Deb,
+            origin: Origin::Github {
+                repo: "Eugeny/tabby".into(),
+            },
+            package: Some("tabby".into()),
+            install_path: None,
+            auto_update: false,
+            cli: false,
+        };
+        // arm64 deb listed first must NOT win on x86_64.
+        let a = assets(&[
+            "tabby-1.0-linux-arm64.deb",
+            "tabby-1.0-linux-armv7l.deb",
+            "tabby-1.0-linux-x64.deb",
+        ]);
+        let picked = pick_asset(&a, &src).unwrap();
+        assert_eq!(picked["name"], "tabby-1.0-linux-x64.deb");
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn detects_versioned_bare_binary() {
+        // trellis ships one asset: a bare binary whose *version* carries dots.
+        // The old "has no dot" test wrongly rejected it as uninstallable.
+        let a = assets(&["trellis-0.16.2-linux-x86_64"]);
+        assert_eq!(detect_kind(&a, "trellis"), Some(Kind::Bin));
+
+        // And it must be pickable once the kind is bin.
+        let src = Source {
+            id: "trellis".into(),
+            name: "trellis".into(),
+            description: None,
+            kind: Kind::Bin,
+            origin: Origin::Github {
+                repo: "PortableDiag/trellis".into(),
+            },
+            package: Some("trellis".into()),
+            install_path: None,
+            auto_update: false,
+            cli: false,
+        };
+        assert_eq!(
+            pick_asset(&a, &src).unwrap()["name"],
+            "trellis-0.16.2-linux-x86_64"
+        );
+    }
+
+    #[test]
+    fn parses_follow_directive() {
+        let doc = r#"{ "version": 1, "follow": ["PortableDiag", " ", "Other"],
+                       "sources": [] }"#;
+        assert_eq!(parse_follows(doc), vec!["PortableDiag", "Other"]);
+        // Absent / array-form configs yield no follows, never an error.
+        assert!(parse_follows(r#"{ "sources": [] }"#).is_empty());
+        assert!(parse_follows("[]").is_empty());
+    }
+
+    #[test]
+    fn sidecars_are_not_binaries() {
+        // A checksum/signature next to a versioned binary must not be mistaken
+        // for the executable.
+        assert!(!is_bare_binary("trellis-0.16.2-linux-x86_64.sha256"));
+        assert!(!is_bare_binary("trellis-0.16.2.tar.gz"));
+        assert!(is_bare_binary("trellis-0.16.2-linux-x86_64"));
+    }
 }

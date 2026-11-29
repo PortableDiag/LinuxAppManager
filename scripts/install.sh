@@ -47,9 +47,20 @@ ensure_runtime_deps() {
   fi
 }
 
+# Prefer the self-contained release and its own installer. Never replace a
+# bundled installation with a loose binary lacking its libraries.
+for image in "$HERE/LinuxAppManager-x86_64.AppImage" "$HERE/../dist/LinuxAppManager-x86_64.AppImage"; do
+  if [ -x "$image" ]; then
+    exec env APPIMAGE_EXTRACT_AND_RUN=1 "$image" --install-self
+  fi
+done
+if [ -f "${XDG_DATA_HOME:-$HOME/.local/share}/linux-app-manager/app/AppRun" ]; then
+  echo "error: use an AppImage release to update the installed bundle" >&2
+  exit 1
+fi
+
 BIN=""
 for c in "$HERE/linux-app-manager" \
-         "$HOME/.cache/cargo-target/linux-app-manager/release/linux-app-manager" \
          "$HERE/../target/release/linux-app-manager"; do
   [ -x "$c" ] && { BIN="$c"; break; }
 done

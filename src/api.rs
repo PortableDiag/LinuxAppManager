@@ -61,7 +61,11 @@ pub struct ApiResponse {
 
 impl ApiResponse {
     pub fn ok(body: Value) -> Self {
-        ApiResponse { status: 200, body, raw: None }
+        ApiResponse {
+            status: 200,
+            body,
+            raw: None,
+        }
     }
 
     pub fn text(content_type: &'static str, text: String) -> Self {
@@ -157,7 +161,11 @@ impl Drop for Server {
 /// Starts the listener. Returns an error the UI can show — a port already in use
 /// is the common one, and silently failing to start a control API is a great way
 /// to waste somebody's afternoon.
-pub fn start(port: u16, key: String, tx: async_channel::Sender<ApiRequest>) -> std::io::Result<Server> {
+pub fn start(
+    port: u16,
+    key: String,
+    tx: async_channel::Sender<ApiRequest>,
+) -> std::io::Result<Server> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(addr)?;
     let running = Arc::new(AtomicBool::new(true));
@@ -189,7 +197,11 @@ pub fn start(port: u16, key: String, tx: async_channel::Sender<ApiRequest>) -> s
     })
 }
 
-fn handle(mut stream: TcpStream, key: &str, tx: &async_channel::Sender<ApiRequest>) -> std::io::Result<()> {
+fn handle(
+    mut stream: TcpStream,
+    key: &str,
+    tx: &async_channel::Sender<ApiRequest>,
+) -> std::io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
 
@@ -222,7 +234,10 @@ fn handle(mut stream: TcpStream, key: &str, tx: &async_channel::Sender<ApiReques
     // to make us allocate for it.
     let presented = headers
         .get("authorization")
-        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
         .map(|s| s.to_string())
         .or_else(|| headers.get("x-api-key").cloned())
         .unwrap_or_default();
@@ -239,7 +254,10 @@ fn handle(mut stream: TcpStream, key: &str, tx: &async_channel::Sender<ApiReques
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     if len > MAX_BODY {
-        return respond(&mut stream, &ApiResponse::error(413, "request body too large"));
+        return respond(
+            &mut stream,
+            &ApiResponse::error(413, "request body too large"),
+        );
     }
     let mut raw = vec![0u8; len];
     if len > 0 {
@@ -274,7 +292,10 @@ fn handle(mut stream: TcpStream, key: &str, tx: &async_channel::Sender<ApiReques
     };
 
     if tx.send_blocking(request).is_err() {
-        return respond(&mut stream, &ApiResponse::error(503, "App Manager is shutting down"));
+        return respond(
+            &mut stream,
+            &ApiResponse::error(503, "App Manager is shutting down"),
+        );
     }
 
     let response = reply_rx
@@ -643,7 +664,10 @@ mod tests {
     fn a_chosen_key_must_be_long_and_pasteable() {
         assert!(validate_key("short").is_err());
         assert!(validate_key("has a space in the middle").is_err());
-        assert_eq!(validate_key("  0123456789abcdefXYZ \n").unwrap(), "0123456789abcdefXYZ");
+        assert_eq!(
+            validate_key("  0123456789abcdefXYZ \n").unwrap(),
+            "0123456789abcdefXYZ"
+        );
     }
 
     #[test]

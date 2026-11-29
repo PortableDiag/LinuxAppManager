@@ -70,7 +70,9 @@ pub fn ensure_localbin_on_path() -> std::io::Result<bool> {
             return Ok(false);
         }
     }
-    let Some(home) = dirs::home_dir() else { return Ok(false) };
+    let Some(home) = dirs::home_dir() else {
+        return Ok(false);
+    };
     let profile = home.join(".profile");
     let marker = "# added by Linux App Manager";
     let existing = std::fs::read_to_string(&profile).unwrap_or_default();
@@ -151,11 +153,80 @@ pub fn load_sources() -> Result<Vec<Source>> {
     Ok(serde_json::from_str(&data)?)
 }
 
-/// Overwrite the live source list.
+/// Seed a complete list in an isolated test home.
+#[cfg(test)]
 pub fn save_sources(srcs: &[Source]) -> Result<()> {
+    update_sources(|current| {
+        *current = srcs.to_vec();
+        Ok(())
+    })
+}
+
+/// Serialize read/modify/write across the GUI, API and timer processes.
+pub fn update_sources<T>(edit: impl FnOnce(&mut Vec<Source>) -> Result<T>) -> Result<T> {
     std::fs::create_dir_all(config_dir())?;
-    std::fs::write(sources_path(), serde_json::to_string_pretty(srcs)?)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(config_dir().join("sources.lock"))?;
+    lock.lock()?;
+    let mut srcs = load_sources()?;
+    let result = edit(&mut srcs)?;
+    for src in &srcs {
+        src.validate()?;
+    }
+    atomic_write(&sources_path(), &serde_json::to_vec_pretty(&srcs)?)?;
+    Ok(result)
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let staged = path.with_extension(format!("{}.new", std::process::id()));
+    std::fs::write(&staged, bytes)?;
+    std::fs::rename(staged, path)?;
     Ok(())
+}
+
+pub fn merge_sources(incoming: Vec<Source>) -> Result<(usize, usize, usize)> {
+    update_sources(|existing| {
+        let (merged, added, updated) = merge(existing, incoming);
+        *existing = merged;
+        Ok((added, updated, existing.len()))
+    })
+}
+
+/// Editing a dialog opened earlier must not resurrect or overwrite a changed source.
+pub fn replace_source(original: &Source, edited: Source) -> Result<()> {
+    anyhow::ensure!(edited.id == original.id, "An edit cannot change the app ID");
+    update_sources(|sources| {
+        let current = sources
+            .iter_mut()
+            .find(|s| s.id == original.id)
+            .ok_or_else(|| anyhow::anyhow!("This source was removed; reopen the list"))?;
+        anyhow::ensure!(
+            serde_json::to_value(&*current)? == serde_json::to_value(original)?,
+            "This source changed while editing; reopen the editor"
+        );
+        *current = edited;
+        Ok(())
+    })
+}
+
+/// Apply only heals whose source was not edited/deleted during the lookup.
+pub fn heal_kinds(before: &[Source], after: &[Source]) -> Result<()> {
+    update_sources(|current| {
+        for (old, new) in before.iter().zip(after) {
+            if old.kind != new.kind {
+                if let Some(src) = current.iter_mut().find(|s| s.id == old.id) {
+                    if serde_json::to_value(&*src)? == serde_json::to_value(old)? {
+                        src.kind = new.kind;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Merge incoming sources into existing, matching on `id`, or failing that on
@@ -172,10 +243,10 @@ pub fn merge(existing: &[Source], incoming: Vec<Source>) -> (Vec<Source>, usize,
     let mut out = existing.to_vec();
     let (mut added, mut updated) = (0, 0);
     for s in incoming {
-        let pos = out
-            .iter()
-            .position(|e| e.id == s.id)
-            .or_else(|| out.iter().position(|e| repo(e).is_some() && repo(e) == repo(&s)));
+        let pos = out.iter().position(|e| e.id == s.id).or_else(|| {
+            out.iter()
+                .position(|e| repo(e).is_some() && repo(e) == repo(&s))
+        });
         match pos {
             Some(pos) => {
                 out[pos] = s;
@@ -223,26 +294,39 @@ const DEFAULT_SOURCES: &str = r#"[
 
 /// Remove a source from the list by id.
 pub fn remove_source(id: &str) -> Result<()> {
-    let mut srcs = load_sources()?;
-    srcs.retain(|s| s.id != id);
-    save_sources(&srcs)
+    update_sources(|srcs| {
+        srcs.retain(|s| s.id != id);
+        Ok(())
+    })
 }
 
 /// Flip a single source's auto-update flag and save.
 pub fn set_auto_update(id: &str, on: bool) -> Result<()> {
-    let mut srcs = load_sources()?;
-    if let Some(s) = srcs.iter_mut().find(|s| s.id == id) {
-        s.auto_update = on;
-    }
-    save_sources(&srcs)
+    update_sources(|srcs| {
+        if let Some(s) = srcs.iter_mut().find(|s| s.id == id) {
+            s.auto_update = on;
+        }
+        Ok(())
+    })
 }
 
 /// App-level settings (not the source list). Today that is only the local API,
 /// which is off until the user turns it on.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
     #[serde(default)]
     pub api_enabled: bool,
+    #[serde(default)]
+    pub theme: Theme,
     #[serde(default = "default_api_port")]
     pub api_port: u16,
 }
@@ -253,7 +337,11 @@ fn default_api_port() -> u16 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { api_enabled: false, api_port: default_api_port() }
+        Settings {
+            api_enabled: false,
+            api_port: default_api_port(),
+            theme: Theme::System,
+        }
     }
 }
 
@@ -270,6 +358,52 @@ pub fn load_settings() -> Settings {
 
 pub fn save_settings(s: &Settings) -> Result<()> {
     std::fs::create_dir_all(config_dir())?;
-    std::fs::write(settings_path(), serde_json::to_string_pretty(s)?)?;
+    atomic_write(&settings_path(), &serde_json::to_vec_pretty(s)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn background_heal_preserves_concurrent_edits_and_additions() {
+        if !crate::test_support::sandbox(
+            "config::tests::background_heal_preserves_concurrent_edits_and_additions",
+        ) {
+            return;
+        }
+        let original = crate::test_support::source();
+        save_sources(std::slice::from_ref(&original)).unwrap();
+        let mut healed = original.clone();
+        healed.kind = crate::model::Kind::Tar;
+        let mut edited = original.clone();
+        edited.name = "Renamed during refresh".into();
+        let mut added = original.clone();
+        added.id = "another-app".into();
+        merge_sources(vec![edited.clone(), added]).unwrap();
+        heal_kinds(
+            std::slice::from_ref(&original),
+            std::slice::from_ref(&healed),
+        )
+        .unwrap();
+        let current = load_sources().unwrap();
+        assert_eq!(current.len(), 2);
+        assert_eq!(current[0].name, edited.name);
+        assert_eq!(current[0].kind, original.kind);
+        save_sources(std::slice::from_ref(&original)).unwrap();
+        heal_kinds(&[original], &[healed]).unwrap();
+        assert_eq!(load_sources().unwrap()[0].kind, crate::model::Kind::Tar);
+    }
+    #[test]
+    fn theme_roundtrips_without_changing_api_settings() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"api_enabled":true,"api_port":8432}"#).unwrap();
+        assert!(matches!(settings.theme, Theme::System));
+        settings.theme = Theme::Dark;
+        let decoded: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert!(matches!(decoded.theme, Theme::Dark));
+        assert!(decoded.api_enabled);
+        assert_eq!(decoded.api_port, 8432);
+    }
 }

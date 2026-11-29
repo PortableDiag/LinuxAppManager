@@ -59,7 +59,7 @@ curl -s -H "X-API-Key: $KEY"            "$BASE/api/status"   # same thing
 - **One action per app at a time.** A second install/update/uninstall of an app
   that already has one running — from the API *or* a click in the window —
   gets **409**. Wait for the first to answer.
-- **`GET /api/apps` hits GitHub**, one release lookup per app. The anonymous
+- **`GET /api/apps` hits GitHub**, one release lookup per app, using a five-minute cache and conditional revalidation. The anonymous
   GitHub limit is 60 requests an hour; a polling loop will burn it. Poll
   `/api/status` instead, which is local.
 - `{id}` is an app id (`com.procomputation.Gapless`) or its display name
@@ -131,7 +131,7 @@ other; restart it to run the new version.
 | Call | Body |
 |---|---|
 | `POST /api/apps` | `{"repo": "owner/repo"}` (or a GitHub URL) — detected like the ＋ button; or `{"source": {...}}` for a full entry |
-| `PATCH /api/apps/{id}` | any of `name`, `description`, `kind` (`bin`/`appimage`/`deb`/`tar`), `package`, `install_path`, `repo` / `url` / `path` / `appupdates` (a feed slug; the origin), `auto_update`, `cli` |
+| `PATCH /api/apps/{id}` | any of `name`, `description`, `kind` (`bin`/`appimage`/`deb`/`tar`/`flatpak`), `package`, `install_path`, `repo` / `url` / `path` / `appupdates` (a feed slug; the origin), `auto_update`, `cli` |
 | `DELETE /api/apps/{id}` | removes it from the list; does **not** uninstall it |
 
 A full `source`:
@@ -165,6 +165,7 @@ Merges answer `{"ok": true, "added": 1, "updated": 0, "total": 14}`.
 | Call | Does |
 |---|---|
 | `POST /api/self-install` | install the running copy, like the Install button on App Manager's own row |
+| `POST /api/update-all` | update every installed app with an available update, regardless of auto-update flag; returns `{updated, failed}` |
 | `POST /api/auto-update` | run the auto-update pass now: `{"updated": [...], "failed": [{name, error}]}` |
 | `POST /api/refresh` | reload the window's list |
 
@@ -176,6 +177,7 @@ Merges answer `{"ok": true, "added": 1, "updated": 0, "total": 14}`.
 
 `POST /api/settings` — any of:
 
+- `theme` — `"system"`, `"light"` or `"dark"`; saved and applied immediately.
 - `api_port` — move the listener (1024–65535). **409** if it cannot bind; the
   API stays on the old port.
 - `api_key` — use this key (16+ printable characters, no spaces).
@@ -185,3 +187,13 @@ Merges answer `{"ok": true, "added": 1, "updated": 0, "total": 14}`.
 
 The reply still arrives on the old connection; the next call must use the new
 port and key.
+
+## Flatpak and source health
+
+A full source can use `kind: "flatpak"` and
+`origin: {"type":"flatpak", "remote":"flathub", "app":"org.example.App", "system":false}`.
+The remote must already exist in the selected installation. PATCH accepts an
+`origin` object to change any origin type; kind and origin must agree for Flatpak.
+Flatpak installed/latest values are commit IDs, compared by identity.
+App responses include `error` (null or a lookup error). Rate limits are not
+silently represented as missing releases. Source IDs stay fixed during editing.

@@ -25,8 +25,12 @@ Like the Android version, **App Manager shows up in its own list and updates its
   - **`deb`** — installed through `apt` behind **pkexec/polkit** (the system auth dialog
     is the Linux equivalent of Android's per-app install confirmation). Version read via
     `dpkg-query`.
-  - **`appimage`** — dropped in `~/Applications`, marked executable, given a `.desktop`
-    launcher, no root. Installed version tracked in a `.version` sidecar.
+  - **`appimage`** — unpacked into `~/.local/share/linux-app-manager/apps/<id>`
+    and launched through AppRun, with its bundled libraries and desktop metadata.
+    No FUSE needed. A custom install path keeps the original AppImage file.
+  - **`bin`** — a single executable in `~/.local/bin`, replaced atomically.
+  - **`flatpak`** — delegates to a configured Flatpak remote, user or system scope.
+    Flatpak owns its files, signatures, dependencies and launchers.
   - **`tar`** — a `.tar.gz`/`.tar.xz`/`.tar.zst` release archive (the cargo-dist /
     common Rust layout). The executable is extracted out of it into `~/.local/bin`,
     no root, version tracked in a sidecar — managed like `bin` from there on.
@@ -96,8 +100,36 @@ so it can update itself out of the box.
   - **Export config…** — write your list as a shareable `{version, sources}` file
     (drop it straight into a repo as an official list).
 
-Imports **merge by `id`** — incoming entries add or replace, existing ones stay.
-`kind` is one of `bin` / `appimage` / `deb` / `tar`.
+Imports **merge by `id` or GitHub repository** — incoming entries add or replace, existing ones stay.
+`kind` is one of `bin` / `appimage` / `deb` / `tar` / `flatpak`.
+
+### Flatpak apps
+
+Install Flatpak and configure the desired remote first. Add via **＋ → Manual…**:
+choose the Flatpak origin and kind, enter the app ID (or full ref), remote name,
+and optionally select system installation. Default is per-user. No remote is added
+automatically. A source document can also contain:
+
+```json
+{"id":"org.gnome.Calculator", "name":"Calculator", "kind":"flatpak",
+ "origin":{"type":"flatpak", "remote":"flathub", "app":"org.gnome.Calculator", "system":false}}
+```
+
+Flatpak updates compare commit IDs, including rebuilds with an unchanged version.
+Install/update/uninstall delegate to noninteractive `flatpak` commands; system-scope
+operations may need the system’s authorization agent. App data is preserved on uninstall.
+
+### Reliability and appearance
+
+Search and filter the loaded list without network requests. **▾ → Appearance…**
+sets System, Light or Dark and persists the choice. Source edits keep stable IDs,
+origin types and terminal flags.
+
+GitHub results are cached for five minutes, then conditionally revalidated using
+ETag/Last-Modified. Lookup and rate-limit errors appear in the list and API, and
+failed timer updates also send a desktop notification (requires `notify-send` and
+a desktop notification service). Per-app file locks prevent GUI/timer/CLI installs
+or removals from overlapping; older running versions must be restarted after upgrading.
 
 ### Local API
 
@@ -130,8 +162,8 @@ sudo apt install libgtk-4-dev libadwaita-1-dev build-essential
 cargo build --release
 ```
 
-Builds go to `~/.cache/cargo-target/linux-app-manager` (the source lives on an exfat
-volume, which lacks the file locking cargo needs — see `.cargo/config.toml`).
+Builds go to the project’s `target/` directory. The project drive is ext4.
+`CARGO_TARGET_DIR` can override this when needed.
 
 ### Runtime dependencies
 
@@ -162,16 +194,18 @@ scripts/build-appimage.sh          # → dist/LinuxAppManager-x86_64.AppImage
 ```
 
 Copy that one file to the other machine, `chmod +x`, and run it. Nothing is installed
-system-wide; it uses its own bundled libraries. (The build assembles under `~/.cache`
-because the repo's exfat volume can't hold the symlinks an AppDir needs; only the
-finished `.AppImage` lands back in `dist/`.)
+system-wide; it uses its own bundled libraries. Tools and AppDirs are assembled
+under `target/`; tool downloads are pinned and checksum-verified. The installed
+release at `~/.local/bin/linux-app-manager` uses a complete bundle on the OS disk,
+so it works with the project drive unmounted. Releases are still built and published
+by hand; there is no CI release workflow.
 
 ---
 
 ## Roadmap
 
-Shipped through **v0.1.19**: GitHub / URL / local sources; all four backends
-(`deb`, `appimage`, `bin`, `tar`); installed-vs-latest list; install / update /
+Shipped through **v0.1.21**: GitHub / URL / local / AppUpdates / Flatpak sources; all five backends
+(`deb`, `appimage`, `bin`, `tar`, `flatpak`); installed-vs-latest list; install / update /
 open / remove / reinstall; refresh; per-app detail view (release notes, download
 size, source, kind); follow-a-GitHub-user as a standing subscription;
 import/export and the curated official list; background update checks via a
@@ -183,7 +217,13 @@ menu entries that keep an unpacked AppImage's own `Exec` field codes and
 `MimeType`, so "Open with" passes the file; and a local HTTP API (off by
 default) that can do everything the window can — see `docs/API.md`.
 
-Next: search / sort / filter chips, Update-all, Flatpak passthrough, themes.
+The former “Next” items are implemented: search, name/update/installed sorting,
+All/Updates/Installed/Not-installed filters, Update all, Flatpak passthrough, and
+System/Light/Dark appearance. Update all updates installed apps with available
+updates regardless of their auto-update flag; it never installs absent apps.
+
+Remaining investigation: the reported atlas freeze (not addressed in this work).
+
 
 ## License
 

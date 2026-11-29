@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+## 0.1.21 — 2026-11-29
+
+- **Finding and updating apps required scanning the whole list and clicking each one.**
+  Added local search, sorting, filter chips and Update all (also `/api/update-all`).
+  The batch updates installed apps only, continues after failures and reports a summary.
+- **The source editor silently rebuilt IDs and reset terminal apps to GUI apps.**
+  Editing now keeps the ID and flags, supports every origin, and validates unsafe IDs
+  and incompatible Flatpak kinds. Background kind healing preserves concurrent edits.
+- **The timer and GUI could still overwrite the same download.** Per-app file locks
+  now coordinate install, uninstall and self-install across processes. Bundle swaps
+  retain the old install until replacement succeeds; tar updates cannot overwrite
+  App Manager’s bundled launcher. Restart older instances after upgrading.
+- **GitHub rate limits looked like nonexistent releases, and timer failures stayed in
+  the journal.** Five-minute caching plus conditional revalidation reduces requests;
+  rate-limit backoff and lookup errors are visible. Failed headless auto-updates also
+  use desktop notifications, including failures to resolve the latest release.
+- **Flatpak and appearance controls were still roadmap promises.** Added delegation
+  to configured Flatpak remotes with explicit user/system scope, and persistent
+  System/Light/Dark controls. Flatpak compares commits so same-version rebuilds update.
+- **Builds still filled the OS disk after the project drive became ext4.** Cargo,
+  AppDirs and bundling tools now live under project `target/`. Tool assets/plugin
+  revision are pinned and checksum-verified. Manual release flow is unchanged.
+- Added isolated backend, cache, configuration, Flatpak command and GTK regressions.
+  The atlas freeze is deliberately outside this change.
+
+
 ## 0.1.20 — 2026-11-25
 
 - **New origin: the private update feed.** `{ "type": "appupdates", "slug": "gapless" }`
